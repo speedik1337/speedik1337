@@ -1,0 +1,4 @@
+work/
+config.ini
+__pycache__/
+*.pyc
