@@ -17,7 +17,7 @@ echo [3/4] Ставлю Demucs...
 C:\Python312\python.exe -m pip install demucs
 echo.
 echo [4/4] Скачиваю модель нейросети (~80 МБ)...
-C:\Python312\python.exe -c "from demucs.pretrained import get_model; get_model(htdemucs); print(Модель готова)"
+C:\Python312\python.exe -c "from demucs.pretrained import get_model; get_model('htdemucs'); print('Model ready')"
 echo.
 echo Готово! Перезапусти бота: в его окне Ctrl+C, потом python bot.py
 echo В окне бота должно появиться: Нейросеть-минус (Demucs): ВКЛ
