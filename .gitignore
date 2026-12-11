@@ -1,0 +1,6 @@
+# секреты и локальные данные — не коммитить
+config.ini
+users.json
+console_output.txt
+__pycache__/
+*.pyc
