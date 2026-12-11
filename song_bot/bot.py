@@ -160,6 +160,39 @@ def apply_filter(uid, af):
     _swap_base(s, out)
 
 
+def apply_first_working(uid, variants, extra_out=None):
+    """Пробует фильтры по очереди, пока один не сработает (разные версии ffmpeg)."""
+    s = sessions[uid]
+    last = None
+    for af in variants:
+        out = tmpname(uid)
+        try:
+            run(["-i", s["base"], "-map", "0:a", "-af", af, *(extra_out or []),
+                 "-c:a", "libmp3lame", "-b:a", "256k", out])
+            _swap_base(s, out)
+            return
+        except Exception as e:
+            last = e
+            log(f"Фильтр не сработал, пробую другой: {af}\n   причина: {str(e).strip()[-300:]}")
+            if os.path.exists(out):
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+    raise RuntimeError(f"ни один вариант фильтра не подошёл: {last}")
+
+
+def pitch_variants(sr, k, tail=""):
+    """Изменение скорости вместе с тоном (как slowed/nightcore), несколько способов."""
+    t = ("," + tail) if tail else ""
+    return [
+        f"asetrate={int(sr*k)},aresample={sr}{t}",
+        f"aresample={sr},asetrate=r={int(sr*k)},aresample=osr={sr}{t}",
+        f"rubberband=tempo={k}:pitch={k}{t}",
+        f"atempo={k}{t}",   # последний шанс: меняет скорость без тона
+    ]
+
+
 def cur_int(uid):
     return INT[sessions[uid].get("intensity", "средняя")]
 
@@ -170,11 +203,12 @@ def do_effect(uid, name):
     p = cur_int(uid)
     if name == "slowed":
         sr = probe_sr(s["base"]); r = p["rev"]
-        apply_filter(uid, f"asetrate={int(sr*p['slow'])},aresample={sr},aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}")
+        apply_first_working(uid, pitch_variants(sr, p["slow"], f"aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}"),
+                            ["-ar", str(sr)])
         return "🐌 Slowed"
     if name == "speed":
         sr = probe_sr(s["base"])
-        apply_filter(uid, f"asetrate={int(sr*p['fast'])},aresample={sr}")
+        apply_first_working(uid, pitch_variants(sr, p["fast"]), ["-ar", str(sr)])
         return "⚡ Speed up"
     if name == "d8":
         apply_filter(uid, f"apulsator=hz={p['pan']}"); return "🎧 8D"
@@ -196,7 +230,13 @@ def do_effect(uid, name):
     if name == "eq_treble":
         apply_filter(uid, "treble=g=6,equalizer=f=8000:t=q:w=1:g=4"); return "🎛 EQ Высокие+"
     if name == "minus":
-        apply_filter(uid, "pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0"); return "🎤 Минус (вокал убран)"
+        apply_first_working(uid, [
+            "aformat=channel_layouts=stereo,pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0",
+            "aformat=channel_layouts=stereo,pan=stereo|FL=0.5*FL-0.5*FR|FR=0.5*FR-0.5*FL",
+            "aformat=channel_layouts=stereo,stereotools=mlev=0.015625",
+            "aformat=channel_layouts=stereo,extrastereo=m=-1",
+        ])
+        return "🎤 Минус (вокал убран)"
     return None
 
 
@@ -667,7 +707,8 @@ def on_cb(c):
         elif act == "send":
             send_result(chat, uid, "✅ Итоговый трек")
     except Exception as e:
-        bot.send_message(chat, f"Ошибка: {e}")
+        log(f"Ошибка на кнопке {act}: {e}")
+        bot.send_message(chat, f"Ошибка: {str(e)[-700:]}")
 
 
 def _refresh(chat, c, uid):
