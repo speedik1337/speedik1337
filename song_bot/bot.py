@@ -82,6 +82,27 @@ if "ВСТАВЬ" in AI_KEY:
     AI_KEY = ""
 HAVE_AI = HAVE_ANTHROPIC and bool(AI_KEY)
 
+
+def find_demucs():
+    """Ищем Python, в котором установлена нейросеть Demucs (обычно отдельный Python 3.12)."""
+    cands = []
+    cfg_py = cfg.get("vocals", "python", fallback="").strip().strip('"')
+    if cfg_py:
+        cands.append([cfg_py])
+    cands += [["py", "-3.12"], [r"C:\Python312\python.exe"], [sys.executable]]
+    for c in cands:
+        try:
+            p = subprocess.run(c + ["-c", "import demucs"], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=120)
+            if p.returncode == 0:
+                return c
+        except Exception:
+            pass
+    return None
+
+
+DEMUCS = find_demucs()
+
 bot = telebot.TeleBot(TOKEN, parse_mode=None)
 sessions = {}
 
@@ -229,6 +250,11 @@ def do_effect(uid, name):
         apply_filter(uid, "equalizer=f=2500:t=q:w=1.5:g=5,equalizer=f=150:t=q:w=1:g=-3"); return "🎛 EQ Голос+"
     if name == "eq_treble":
         apply_filter(uid, "treble=g=6,equalizer=f=8000:t=q:w=1:g=4"); return "🎛 EQ Высокие+"
+    if name in ("minus", "vocals") and DEMUCS:
+        demucs_apply(uid, "no_vocals" if name == "minus" else "vocals")
+        return "🎤 Минус (нейросеть)" if name == "minus" else "🗣 Только вокал (нейросеть)"
+    if name == "vocals":
+        return "NO_DEMUCS"
     if name == "minus":
         apply_first_working(uid, [
             "aformat=channel_layouts=stereo,pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0",
@@ -236,8 +262,49 @@ def do_effect(uid, name):
             "aformat=channel_layouts=stereo,stereotools=mlev=0.015625",
             "aformat=channel_layouts=stereo,extrastereo=m=-1",
         ])
-        return "🎤 Минус (вокал убран)"
+        return "🎤 Минус (простой метод — для чистого минуса установи Demucs)"
     return None
+
+
+# ------- нейросеть Demucs: разделение на голос и музыку -------
+def demucs_apply(uid, stem):
+    """stem: 'no_vocals' (минус) или 'vocals' (акапелла). Результат кешируется."""
+    s = sessions[uid]
+    st = s.get("stems")
+    # если уже делили этот трек (или текущий трек — результат того разделения), берём из кеша
+    if not (st and s["base"] in (st["src"], st.get("out_no_vocals"), st.get("out_vocals"))
+            and os.path.exists(st[stem])):
+        outdir = os.path.join(WORK, f"{uid}_sep")
+        shutil.rmtree(outdir, ignore_errors=True)
+        name = f"{uid}_sepin"
+        inp = os.path.join(WORK, name + ".wav")
+        run(["-i", s["base"], "-ac", "2", "-ar", "44100", inp])
+        log("Demucs: отделяю вокал…")
+        p = subprocess.run(DEMUCS + ["-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
+                                     "-o", outdir, inp],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if os.path.exists(inp):
+            os.remove(inp)
+        folder = os.path.join(outdir, "htdemucs", name)
+        if p.returncode != 0 or not os.path.exists(os.path.join(folder, "no_vocals.wav")):
+            err = p.stderr.decode("utf-8", "replace")[-600:]
+            raise RuntimeError("Demucs не смог обработать трек: " + err)
+        st = {"src": s["base"],
+              "no_vocals": os.path.join(folder, "no_vocals.wav"),
+              "vocals": os.path.join(folder, "vocals.wav")}
+        s["stems"] = st
+    out = tmpname(uid)
+    run(["-i", st[stem], "-c:a", "libmp3lame", "-b:a", "256k", out])
+    keep_src = st["src"]
+    old = s["base"]
+    s["base"] = out
+    # не удаляем исходник разделения, чтобы можно было взять вторую дорожку
+    if old not in (keep_src, s.get("orig"), out) and os.path.exists(old):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    st["out_" + stem] = out
 
 
 # ------- рендер и отправка -------
@@ -306,7 +373,8 @@ def menu(uid=None):
     m.add(B("🎧 8D", callback_data="d8"), B("🔊 Бас", callback_data="bass"))
     m.add(B("🌊 Reverb", callback_data="reverb"), B("📈 Громкость", callback_data="norm"))
     m.add(B("🎚 Fade", callback_data="fade"), B("🎛 Эквалайзер", callback_data="eq"))
-    m.add(B("🎤 Минус (караоке)", callback_data="minus"), B("✂️ Обрезать", callback_data="trim"))
+    m.add(B("🎤 Минус (без голоса)", callback_data="minus"), B("🗣 Только вокал", callback_data="vocals"))
+    m.add(B("✂️ Обрезать", callback_data="trim"))
     m.add(B("🖼 Обложка", callback_data="cover"), B("📝 Название", callback_data="title"))
     m.add(B("🎤 Исполнитель", callback_data="artist"), B("🔗 Склеить", callback_data="merge"))
     m.add(B("🎚 Мэшап", callback_data="mash"), B(f"↔️ Переход: {xf}", callback_data="xf"))
@@ -422,6 +490,8 @@ def on_text(message):
         bits = ["slowed, speed up, 8D, бас, reverb, громкость, fade, эквалайзер, минус (караоке)",
                 "обрезка, обложка, название, исполнитель, склейка, мэшап, голосовое, кружок"]
         extra = []
+        extra.append("✅ минус и акапелла через нейросеть" if DEMUCS
+                     else "ℹ️ чистый минус: установи Demucs (VPS_SETUP.md)")
         extra.append("✅ умный подбор темпа при склейке" if HAVE_LIBROSA
                      else "ℹ️ подбор темпа: установи librosa (install_ai.bat)")
         extra.append("✅ ИИ-советчик включён" if HAVE_AI
@@ -577,7 +647,7 @@ def export_note(chat_id, uid):
 
 # ------- ИИ-советчик -------
 AI_VOCAB = ["slowed", "speed", "d8", "bass", "reverb", "norm", "fade",
-            "eq_bass", "eq_voice", "eq_treble", "minus"]
+            "eq_bass", "eq_voice", "eq_treble", "minus", "vocals"]
 
 
 def ai_plan(desc):
@@ -587,7 +657,7 @@ def ai_plan(desc):
         "Используй ТОЛЬКО эти эффекты (их коды): "
         "slowed (медленно+реверб), speed (быстрее/nightcore), d8 (8D-объём), bass (бас+), "
         "reverb (эхо/объём), norm (ровная громкость), fade (плавный вход/выход), "
-        "eq_bass, eq_voice, eq_treble (эквалайзер), minus (убрать вокал/караоке). "
+        "eq_bass, eq_voice, eq_treble (эквалайзер), minus (убрать вокал/караоке), vocals (оставить только голос). "
         "Верни СТРОГО JSON без пояснений в формате: "
         "{\"mood\":\"<2-4 слова по-русски>\",\"intensity\":\"слабая|средняя|сильная\","
         "\"steps\":[\"<код>\", ...]}. 1–4 эффекта, по порядку применения."
@@ -648,9 +718,15 @@ def on_cb(c):
     bot.answer_callback_query(c.id)
     try:
         if act in ("slowed", "speed", "d8", "bass", "reverb", "norm", "fade",
-                   "eq_bass", "eq_voice", "eq_treble", "minus"):
+                   "eq_bass", "eq_voice", "eq_treble", "minus", "vocals"):
+            if act in ("minus", "vocals") and DEMUCS:
+                bot.send_message(chat, "⏳ Нейросеть отделяет голос от музыки, это 1–4 минуты…")
+                bot.send_chat_action(chat, "upload_audio")
             lbl = do_effect(uid, act)
-            if lbl is None:
+            if lbl == "NO_DEMUCS":
+                bot.send_message(chat, "«Только вокал» работает через нейросеть Demucs. "
+                                       "Она не установлена — см. VPS_SETUP.md, раздел про Demucs.")
+            elif lbl is None:
                 bot.send_message(chat, "Трек слишком короткий для этого эффекта.")
             else:
                 send_result(chat, uid, lbl)
@@ -724,6 +800,7 @@ def main():
     print(f"  Song-бот @{me.username} запущен.")
     print(f"  ffmpeg: {FFMPEG}")
     print(f"  Бит-мэтчинг (librosa): {'ВКЛ' if HAVE_LIBROSA else 'выкл'}")
+    print(f"  Нейросеть-минус (Demucs): {'ВКЛ (' + ' '.join(DEMUCS) + ')' if DEMUCS else 'выкл'}")
     print(f"  ИИ-советчик (Claude {AI_MODEL}): {'ВКЛ' if HAVE_AI else 'выкл'}")
     print("  Закрой окно, чтобы остановить.")
     print("=" * 54)
