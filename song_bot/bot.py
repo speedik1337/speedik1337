@@ -1,25 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-Telegram-бот для редактирования песен (ffmpeg).
+Telegram-бот для редактирования песен (ffmpeg) + ИИ-советчик (Claude).
 
-Эффекты (накладываются друг на друга), настройки, экспорт и УМНАЯ СКЛЕЙКА двух треков.
-
-Кнопки:
-  🐌 Slowed · ⚡ Speed up · 🎧 8D · 🔊 Бас · 🌊 Reverb
-  📈 Громкость (нормализация) · 🎚 Fade in/out · ✂️ Обрезать
-  🖼 Обложка · 📝 Название · 🎤 Исполнитель
-  🔗 Склеить (умная склейка: подбор темпа + кроссфейд)
-  ⚙️ Сила эффекта · ♻️ Сброс
-  🎙 В голосовое · ⭕ Кружок · ✅ Прислать
+Эффекты (накладываются друг на друга), эквалайзер, минус (караоке),
+склейка и мэшап двух треков, экспорт в голосовое/кружок, ИИ по описанию настроения.
 
 Требования:
   pip install pyTelegramBotAPI         (обязательно)
-  pip install librosa                  (необязательно — для авто-подбора темпа при склейке)
+  pip install librosa                  (необязательно — умный подбор темпа при склейке)
+  pip install anthropic                (необязательно — ИИ-советчик; нужен ключ Claude API)
   ffmpeg + ffprobe в PATH              (обязательно)
 """
 
 import os
+import re
 import sys
+import json
 import time
 import shutil
 import subprocess
@@ -34,13 +30,18 @@ except ImportError:
     input("Enter для выхода...")
     sys.exit(1)
 
-# librosa — опционально (умный бит-мэтчинг)
 try:
     import librosa
     import numpy as _np
     HAVE_LIBROSA = True
 except Exception:
     HAVE_LIBROSA = False
+
+try:
+    from anthropic import Anthropic
+    HAVE_ANTHROPIC = True
+except Exception:
+    HAVE_ANTHROPIC = False
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, "work")
@@ -75,6 +76,12 @@ if not FFMPEG or not FFPROBE:
     die("Не найден ffmpeg/ffprobe. Установи ffmpeg и добавь в PATH, "
         "или пропиши пути в config.ini [tools].")
 
+AI_KEY = cfg.get("ai", "api_key", fallback="").strip() or os.environ.get("ANTHROPIC_API_KEY", "")
+AI_MODEL = cfg.get("ai", "model", fallback="claude-opus-5-5").strip() or "claude-opus-5-5"
+if "ВСТАВЬ" in AI_KEY:
+    AI_KEY = ""
+HAVE_AI = HAVE_ANTHROPIC and bool(AI_KEY)
+
 bot = telebot.TeleBot(TOKEN, parse_mode=None)
 sessions = {}
 
@@ -83,13 +90,14 @@ def log(m):
     print(f"[{datetime.now():%H:%M:%S}] {m}")
 
 
-# ------- пресеты силы эффекта -------
 INT = {
     "слабая":  {"slow": 0.92, "fast": 1.12, "bass": 5,  "rev": (0.8, 0.88, 500, 0.25), "pan": 0.05},
     "средняя": {"slow": 0.85, "fast": 1.22, "bass": 8,  "rev": (0.8, 0.90, 800, 0.40), "pan": 0.08},
     "сильная": {"slow": 0.78, "fast": 1.35, "bass": 12, "rev": (0.85, 0.92, 1200, 0.5), "pan": 0.12},
 }
 INT_ORDER = ["слабая", "средняя", "сильная"]
+XF = {"короткий": 3.0, "средний": 6.0, "длинный": 10.0}
+XF_ORDER = ["короткий", "средний", "длинный"]
 
 
 # ------- ffmpeg helpers -------
@@ -156,6 +164,42 @@ def cur_int(uid):
     return INT[sessions[uid].get("intensity", "средняя")]
 
 
+# ------- один эффект (используется и кнопками, и ИИ) -------
+def do_effect(uid, name):
+    s = sessions[uid]
+    p = cur_int(uid)
+    if name == "slowed":
+        sr = probe_sr(s["base"]); r = p["rev"]
+        apply_filter(uid, f"asetrate={int(sr*p['slow'])},aresample={sr},aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}")
+        return "🐌 Slowed"
+    if name == "speed":
+        sr = probe_sr(s["base"])
+        apply_filter(uid, f"asetrate={int(sr*p['fast'])},aresample={sr}")
+        return "⚡ Speed up"
+    if name == "d8":
+        apply_filter(uid, f"apulsator=hz={p['pan']}"); return "🎧 8D"
+    if name == "bass":
+        apply_filter(uid, f"bass=g={p['bass']}"); return "🔊 Бас"
+    if name == "reverb":
+        r = p["rev"]; apply_filter(uid, f"aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}"); return "🌊 Reverb"
+    if name == "norm":
+        apply_filter(uid, "loudnorm=I=-14:TP=-1.5:LRA=11"); return "📈 Громкость"
+    if name == "fade":
+        dur = probe_dur(s["base"])
+        if dur < 5:
+            return None
+        apply_filter(uid, f"afade=t=in:st=0:d=2,afade=t=out:st={dur-3:.2f}:d=3"); return "🎚 Fade"
+    if name == "eq_bass":
+        apply_filter(uid, "equalizer=f=80:t=q:w=1:g=6,equalizer=f=250:t=q:w=1:g=3"); return "🎛 EQ Басы+"
+    if name == "eq_voice":
+        apply_filter(uid, "equalizer=f=2500:t=q:w=1.5:g=5,equalizer=f=150:t=q:w=1:g=-3"); return "🎛 EQ Голос+"
+    if name == "eq_treble":
+        apply_filter(uid, "treble=g=6,equalizer=f=8000:t=q:w=1:g=4"); return "🎛 EQ Высокие+"
+    if name == "minus":
+        apply_filter(uid, "pan=stereo|c0=0.5*c0-0.5*c1|c1=0.5*c1-0.5*c0"); return "🎤 Минус (вокал убран)"
+    return None
+
+
 # ------- рендер и отправка -------
 def render(uid):
     s = sessions[uid]
@@ -197,8 +241,7 @@ def send_result(chat_id, uid, note=""):
         return
     s = sessions[uid]
     th = thumb_for(uid)
-    cap = note or "Готово"
-    kw = dict(caption=cap, title=s.get("title") or None,
+    kw = dict(caption=note or "Готово", title=s.get("title") or None,
               performer=s.get("artist") or None, reply_markup=menu(uid))
     try:
         with open(out, "rb") as f:
@@ -214,24 +257,36 @@ def send_result(chat_id, uid, note=""):
 
 # ------- меню -------
 def menu(uid=None):
-    inten = sessions.get(uid, {}).get("intensity", "средняя") if uid else "средняя"
+    s = sessions.get(uid, {}) if uid else {}
+    inten = s.get("intensity", "средняя")
+    xf = s.get("xf", "средний")
     m = types.InlineKeyboardMarkup(row_width=2)
     B = types.InlineKeyboardButton
     m.add(B("🐌 Slowed", callback_data="slowed"), B("⚡ Speed up", callback_data="speed"))
     m.add(B("🎧 8D", callback_data="d8"), B("🔊 Бас", callback_data="bass"))
     m.add(B("🌊 Reverb", callback_data="reverb"), B("📈 Громкость", callback_data="norm"))
-    m.add(B("🎚 Fade in/out", callback_data="fade"), B("✂️ Обрезать", callback_data="trim"))
+    m.add(B("🎚 Fade", callback_data="fade"), B("🎛 Эквалайзер", callback_data="eq"))
+    m.add(B("🎤 Минус (караоке)", callback_data="minus"), B("✂️ Обрезать", callback_data="trim"))
     m.add(B("🖼 Обложка", callback_data="cover"), B("📝 Название", callback_data="title"))
     m.add(B("🎤 Исполнитель", callback_data="artist"), B("🔗 Склеить", callback_data="merge"))
+    m.add(B("🎚 Мэшап", callback_data="mash"), B(f"↔️ Переход: {xf}", callback_data="xf"))
     m.add(B(f"⚙️ Сила: {inten}", callback_data="intensity"), B("♻️ Сброс", callback_data="reset"))
     m.add(B("🎙 В голосовое", callback_data="voice"), B("⭕ Кружок", callback_data="note"))
-    m.add(B("✅ Прислать", callback_data="send"))
+    m.add(B("🤖 ИИ-настроение", callback_data="ai"), B("✅ Прислать", callback_data="send"))
+    return m
+
+
+def eq_menu():
+    m = types.InlineKeyboardMarkup(row_width=2)
+    B = types.InlineKeyboardButton
+    m.add(B("Басы +", callback_data="eq_bass"), B("Голос +", callback_data="eq_voice"))
+    m.add(B("Высокие +", callback_data="eq_treble"), B("↩️ Назад", callback_data="back"))
     return m
 
 
 # ------- приём аудио -------
 def download_as_mp3(uid, file_id, fname):
-    info = bot.get_file(file_id)          # кидает исключение, если >20 МБ
+    info = bot.get_file(file_id)
     data = bot.download_file(info.file_path)
     tmp = os.path.join(WORK, f"{uid}_dl{os.path.splitext(fname)[1] or '.bin'}")
     with open(tmp, "wb") as f:
@@ -247,16 +302,15 @@ def download_as_mp3(uid, file_id, fname):
 
 def handle_incoming_audio(message, file_id, fname, title="", artist=""):
     uid = message.from_user.id
-    # идёт склейка — это второй трек
-    if uid in sessions and sessions[uid].get("await") == "merge2":
+    pending = sessions.get(uid, {}).get("await")
+    if uid in sessions and pending in ("merge2", "mash2"):
         try:
             second = download_as_mp3(uid, file_id, fname)
         except Exception as e:
             bot.reply_to(message, f"Файл не принят (лимит ~20 МБ): {e}")
             return
-        do_merge(message, second)
+        do_merge(message, second, "mash" if pending == "mash2" else "merge")
         return
-    # новый трек
     try:
         orig = download_as_mp3(uid, file_id, fname)
     except Exception as e:
@@ -268,7 +322,7 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
         "orig": base, "base": base,
         "title": title or read_tag(base, "title"),
         "artist": artist or read_tag(base, "artist"),
-        "cover": None, "await": None, "intensity": "средняя",
+        "cover": None, "await": None, "intensity": "средняя", "xf": "средний",
     }
     dur = probe_dur(base)
     bot.reply_to(message, f"Трек принят ({int(dur//60)}:{int(dur % 60):02d}). Выбери действие 👇",
@@ -325,11 +379,15 @@ def on_text(message):
     uid = message.from_user.id
     txt = (message.text or "").strip()
     if txt.startswith("/start") or txt.startswith("/help"):
-        extra = "✅ умная склейка с подбором темпа включена" if HAVE_LIBROSA \
-            else "ℹ️ склейка работает; для авто-подбора темпа установи librosa (install_ai.bat)"
-        bot.reply_to(message, "Привет! Пришли песню (аудио) — дам кнопки: slowed, speed up, 8D, "
-                              "бас, reverb, громкость, fade, обрезка, обложка, название, "
-                              f"исполнитель, склейка, голосовое, кружок.\n{extra}")
+        bits = ["slowed, speed up, 8D, бас, reverb, громкость, fade, эквалайзер, минус (караоке)",
+                "обрезка, обложка, название, исполнитель, склейка, мэшап, голосовое, кружок"]
+        extra = []
+        extra.append("✅ умный подбор темпа при склейке" if HAVE_LIBROSA
+                     else "ℹ️ подбор темпа: установи librosa (install_ai.bat)")
+        extra.append("✅ ИИ-советчик включён" if HAVE_AI
+                     else "ℹ️ ИИ-советчик: нужен ключ Claude (см. README)")
+        bot.reply_to(message, "Пришли песню (аудио) — дам кнопки:\n• " + "\n• ".join(bits) +
+                     "\n" + "\n".join(extra))
         return
     if uid not in sessions:
         bot.reply_to(message, "Пришли песню, чтобы начать.")
@@ -344,6 +402,9 @@ def on_text(message):
         send_result(message.chat.id, uid, f"Исполнитель: {txt}")
     elif mode == "trim":
         do_trim(message, txt)
+    elif mode == "ai":
+        s["await"] = None
+        ai_handle(message, txt)
     else:
         bot.reply_to(message, "Выбери действие кнопкой 👇", reply_markup=menu(uid))
 
@@ -379,7 +440,7 @@ def do_trim(message, txt):
     send_result(message.chat.id, uid, f"Обрезано: {int(start)}–{int(end)} сек")
 
 
-# ------- умная склейка -------
+# ------- склейка / мэшап -------
 def detect_bpm(path):
     if not HAVE_LIBROSA:
         return None
@@ -392,11 +453,10 @@ def detect_bpm(path):
         return None
 
 
-def do_merge(message, second_path):
+def do_merge(message, second_path, mode="merge"):
     uid = message.from_user.id
     s = sessions[uid]
-    a = s["base"]
-    b = second_path
+    a, b = s["base"], second_path
     info = []
     bfix = b
     ba, bb = detect_bpm(a), detect_bpm(b)
@@ -408,23 +468,31 @@ def do_merge(message, second_path):
                 run(["-i", b, "-filter:a", f"atempo={factor:.4f}",
                      "-c:a", "libmp3lame", "-b:a", "256k", tmp])
                 bfix = tmp
-                info.append(f"темп 2-го {bb:.0f}→{ba:.0f} BPM")
+                info.append(f"темп {bb:.0f}→{ba:.0f}")
             except Exception:
                 info.append(f"BPM {ba:.0f}/{bb:.0f}")
         else:
-            info.append(f"BPM {ba:.0f}/{bb:.0f}, подгон не нужен")
+            info.append(f"BPM {ba:.0f}/{bb:.0f}")
     elif not HAVE_LIBROSA:
-        info.append("без бит-мэтчинга (нет librosa)")
+        info.append("без бит-мэтчинга")
 
-    da, db = probe_dur(a), probe_dur(bfix)
-    xf = max(2.0, min(6.0, da / 2, db / 2))
     out = tmpname(uid)
     try:
-        run(["-i", a, "-i", bfix,
-             "-filter_complex", f"[0:a][1:a]acrossfade=d={xf:.1f}:c1=tri:c2=tri",
-             "-c:a", "libmp3lame", "-b:a", "256k", out])
+        if mode == "mash":
+            run(["-i", a, "-i", bfix, "-filter_complex",
+                 "[0:a]volume=1[x];[1:a]volume=0.85[y];"
+                 "[x][y]amix=inputs=2:duration=longest:normalize=0,dynaudnorm",
+                 "-c:a", "libmp3lame", "-b:a", "256k", out])
+            head = "🎚 Мэшап внахлёст"
+        else:
+            da, db = probe_dur(a), probe_dur(bfix)
+            xf = max(1.5, min(XF[s.get("xf", "средний")], da / 2, db / 2))
+            run(["-i", a, "-i", bfix, "-filter_complex",
+                 f"[0:a][1:a]acrossfade=d={xf:.1f}:c1=tri:c2=tri",
+                 "-c:a", "libmp3lame", "-b:a", "256k", out])
+            head = f"🔗 Склеено (переход {xf:.0f}с)"
     except Exception as e:
-        bot.send_message(message.chat.id, f"Не удалось склеить: {e}")
+        bot.send_message(message.chat.id, f"Не удалось: {e}")
         s["await"] = None
         return
     _swap_base(s, out)
@@ -434,11 +502,11 @@ def do_merge(message, second_path):
             os.remove(b)
         except OSError:
             pass
-    note = "🔗 Склеено (" + (" · ".join(info) if info else f"кроссфейд {xf:.0f} сек") + ")"
-    send_result(message.chat.id, uid, note)
+    tail = (" · " + " · ".join(info)) if info else ""
+    send_result(message.chat.id, uid, head + tail)
 
 
-# ------- экспорт: голосовое / кружок -------
+# ------- экспорт -------
 def export_voice(chat_id, uid):
     s = sessions[uid]
     out = os.path.join(WORK, f"{uid}_voice.ogg")
@@ -449,7 +517,8 @@ def export_voice(chat_id, uid):
 
 def export_note(chat_id, uid):
     s = sessions[uid]
-    dur = min(probe_dur(s["base"]), 59.5)
+    full = probe_dur(s["base"])
+    dur = min(full, 59.5)
     out = os.path.join(WORK, f"{uid}_note.mp4")
     if s.get("cover"):
         vin = ["-loop", "1", "-i", s["cover"]]
@@ -462,8 +531,68 @@ def export_note(chat_id, uid):
          "-c:a", "aac", "-b:a", "128k", "-shortest", out])
     with open(out, "rb") as f:
         bot.send_video_note(chat_id, f)
-    if dur < probe_dur(s["base"]):
+    if dur < full:
         bot.send_message(chat_id, "Кружок обрезан до 60 сек (ограничение Telegram).")
+
+
+# ------- ИИ-советчик -------
+AI_VOCAB = ["slowed", "speed", "d8", "bass", "reverb", "norm", "fade",
+            "eq_bass", "eq_voice", "eq_treble", "minus"]
+
+
+def ai_plan(desc):
+    client = Anthropic(api_key=AI_KEY)
+    system = (
+        "Ты подбираешь аудиоэффекты для песни по описанию настроения от пользователя. "
+        "Используй ТОЛЬКО эти эффекты (их коды): "
+        "slowed (медленно+реверб), speed (быстрее/nightcore), d8 (8D-объём), bass (бас+), "
+        "reverb (эхо/объём), norm (ровная громкость), fade (плавный вход/выход), "
+        "eq_bass, eq_voice, eq_treble (эквалайзер), minus (убрать вокал/караоке). "
+        "Верни СТРОГО JSON без пояснений в формате: "
+        "{\"mood\":\"<2-4 слова по-русски>\",\"intensity\":\"слабая|средняя|сильная\","
+        "\"steps\":[\"<код>\", ...]}. 1–4 эффекта, по порядку применения."
+    )
+    msg = client.messages.create(
+        model=AI_MODEL, max_tokens=400, system=system,
+        messages=[{"role": "user", "content": desc}],
+    )
+    txt = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
+    m = re.search(r"\{.*\}", txt, re.S)
+    if not m:
+        raise ValueError("ИИ не вернул план")
+    data = json.loads(m.group(0))
+    steps = [s for s in data.get("steps", []) if s in AI_VOCAB][:4]
+    if not steps:
+        raise ValueError("ИИ не выбрал подходящих эффектов")
+    data["steps"] = steps
+    return data
+
+
+def ai_handle(message, desc):
+    uid = message.from_user.id
+    s = sessions[uid]
+    if not HAVE_AI:
+        bot.reply_to(message, "ИИ-советчик не настроен. Нужен ключ Claude API в config.ini "
+                              "(секция [ai]) и  pip install anthropic. Подробности в README.")
+        return
+    bot.send_chat_action(message.chat.id, "typing")
+    try:
+        plan = ai_plan(desc)
+    except Exception as e:
+        bot.reply_to(message, f"ИИ не смог подобрать: {e}")
+        return
+    if plan.get("intensity") in INT:
+        s["intensity"] = plan["intensity"]
+    labels = []
+    for st in plan["steps"]:
+        try:
+            lbl = do_effect(uid, st)
+            if lbl:
+                labels.append(lbl)
+        except Exception:
+            pass
+    mood = plan.get("mood", "готово")
+    send_result(message.chat.id, uid, f"🤖 {mood}: " + (", ".join(labels) if labels else "—"))
 
 
 # ------- кнопки -------
@@ -478,36 +607,17 @@ def on_cb(c):
     chat = c.message.chat.id
     bot.answer_callback_query(c.id)
     try:
-        if act == "slowed":
-            sr = probe_sr(s["base"]); p = cur_int(uid)
-            r = p["rev"]
-            apply_filter(uid, f"asetrate={int(sr*p['slow'])},aresample={sr},"
-                              f"aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}")
-            send_result(chat, uid, "🐌 Slowed + reverb")
-        elif act == "speed":
-            sr = probe_sr(s["base"]); p = cur_int(uid)
-            apply_filter(uid, f"asetrate={int(sr*p['fast'])},aresample={sr}")
-            send_result(chat, uid, "⚡ Speed up")
-        elif act == "d8":
-            apply_filter(uid, f"apulsator=hz={cur_int(uid)['pan']}")
-            send_result(chat, uid, "🎧 8D audio")
-        elif act == "bass":
-            apply_filter(uid, f"bass=g={cur_int(uid)['bass']}")
-            send_result(chat, uid, "🔊 Бас усилен")
-        elif act == "reverb":
-            r = cur_int(uid)["rev"]
-            apply_filter(uid, f"aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}")
-            send_result(chat, uid, "🌊 Reverb")
-        elif act == "norm":
-            apply_filter(uid, "loudnorm=I=-14:TP=-1.5:LRA=11")
-            send_result(chat, uid, "📈 Громкость выровнена")
-        elif act == "fade":
-            dur = probe_dur(s["base"])
-            if dur < 5:
-                bot.send_message(chat, "Трек слишком короткий для fade.")
+        if act in ("slowed", "speed", "d8", "bass", "reverb", "norm", "fade",
+                   "eq_bass", "eq_voice", "eq_treble", "minus"):
+            lbl = do_effect(uid, act)
+            if lbl is None:
+                bot.send_message(chat, "Трек слишком короткий для этого эффекта.")
             else:
-                apply_filter(uid, f"afade=t=in:st=0:d=2,afade=t=out:st={dur-3:.2f}:d=3")
-                send_result(chat, uid, "🎚 Fade in/out")
+                send_result(chat, uid, lbl)
+        elif act == "eq":
+            bot.send_message(chat, "Выбери эквалайзер:", reply_markup=eq_menu())
+        elif act == "back":
+            bot.send_message(chat, "Меню:", reply_markup=menu(uid))
         elif act == "trim":
             s["await"] = "trim"
             bot.send_message(chat, "Пришли отрезок: начало конец.\nПример:  0:15 1:20")
@@ -522,16 +632,30 @@ def on_cb(c):
             bot.send_message(chat, "Пришли нового исполнителя:")
         elif act == "merge":
             s["await"] = "merge2"
-            tip = "Бот сам подберёт темп и сделает плавный переход." if HAVE_LIBROSA \
-                else "Будет плавный кроссфейд (для подбора темпа установи librosa)."
+            tip = "Бот подберёт темп и плавно склеит." if HAVE_LIBROSA else "Будет плавный кроссфейд."
             bot.send_message(chat, "Пришли ВТОРОЙ трек — приклею его к текущему.\n" + tip)
+        elif act == "mash":
+            s["await"] = "mash2"
+            tip = "Бот подгонит темп и наложит треки друг на друга." if HAVE_LIBROSA \
+                else "Наложу треки друг на друга."
+            bot.send_message(chat, "Пришли ВТОРОЙ трек для мэшапа (звучат одновременно).\n" + tip)
+        elif act == "xf":
+            cur = s.get("xf", "средний")
+            s["xf"] = XF_ORDER[(XF_ORDER.index(cur) + 1) % len(XF_ORDER)]
+            _refresh(chat, c, uid)
         elif act == "intensity":
             cur = s.get("intensity", "средняя")
             s["intensity"] = INT_ORDER[(INT_ORDER.index(cur) + 1) % len(INT_ORDER)]
-            try:
-                bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=menu(uid))
-            except Exception:
-                bot.send_message(chat, f"Сила эффекта: {s['intensity']}", reply_markup=menu(uid))
+            _refresh(chat, c, uid)
+        elif act == "ai":
+            if not HAVE_AI:
+                bot.send_message(chat, "ИИ-советчик не настроен (нужен ключ Claude API в config.ini "
+                                       "[ai] и pip install anthropic). См. README.")
+            else:
+                s["await"] = "ai"
+                bot.send_message(chat, "Опиши настроение словами — подберу эффекты.\n"
+                                       "Напр.: «сделай грустно и медленно», «энергично для спортзала», "
+                                       "«убери голос, нужен минус».")
         elif act == "reset":
             _swap_base(s, s["orig"]); s["base"] = s["orig"]
             s["cover"] = None; s["await"] = None
@@ -546,12 +670,20 @@ def on_cb(c):
         bot.send_message(chat, f"Ошибка: {e}")
 
 
+def _refresh(chat, c, uid):
+    try:
+        bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=menu(uid))
+    except Exception:
+        bot.send_message(chat, "Обновлено.", reply_markup=menu(uid))
+
+
 def main():
     me = bot.get_me()
     print("=" * 54)
     print(f"  Song-бот @{me.username} запущен.")
     print(f"  ffmpeg: {FFMPEG}")
-    print(f"  Умный бит-мэтчинг (librosa): {'ВКЛ' if HAVE_LIBROSA else 'выкл'}")
+    print(f"  Бит-мэтчинг (librosa): {'ВКЛ' if HAVE_LIBROSA else 'выкл'}")
+    print(f"  ИИ-советчик (Claude {AI_MODEL}): {'ВКЛ' if HAVE_AI else 'выкл'}")
     print("  Закрой окно, чтобы остановить.")
     print("=" * 54)
     log("Жду песню…")
