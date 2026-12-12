@@ -12,7 +12,23 @@ try:
 except Exception:
     pass
 
+import wave
+
+import numpy as np
 from faster_whisper import WhisperModel
+
+
+def load_wav(path):
+    """Читаем 16 кГц моно wav (его готовит бот через ffmpeg) — без PyAV,
+    у которого бывают несовместимые версии."""
+    with wave.open(path, "rb") as w:
+        ch, width, frames = w.getnchannels(), w.getsampwidth(), w.readframes(w.getnframes())
+    if width != 2:
+        raise RuntimeError("ожидался 16-битный wav")
+    a = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if ch > 1:
+        a = a.reshape(-1, ch).mean(axis=1)
+    return a
 
 
 def main():
@@ -22,7 +38,7 @@ def main():
     beam = int(sys.argv[4]) if len(sys.argv) > 4 else 3
     model = WhisperModel(size, device="cpu", compute_type="int8",
                          cpu_threads=os.cpu_count() or 2)
-    segments, info = model.transcribe(path, language=lang, beam_size=beam, vad_filter=True,
+    segments, info = model.transcribe(load_wav(path), language=lang, beam_size=beam, vad_filter=True,
                                       condition_on_previous_text=False)
     print(f"LANG:{info.language}", flush=True)
     total = info.duration or 1

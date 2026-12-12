@@ -927,7 +927,7 @@ def transcribe_track(chat, uid):
     step = "<b>Шаг 2/2</b> · " if DEMUCS else ""
     with Busy(chat, f"🎙 {step}записываю слова", "typing", uid):
         wav = os.path.join(WORK, f"{uid}_asr.wav")
-        run(["-i", src, "-ac", "1", "-ar", "16000", wav])
+        run(["-i", src, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav])
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         cmd = WHISPER + [TRANSCRIBE, wav, WHISPER_MODEL, WHISPER_LANG or "auto", WHISPER_BEAM]
         log("Whisper: распознаю текст…")
@@ -1158,7 +1158,11 @@ def on_cb(c):
                 send_result(chat, uid, "✓ Готово", keyboard=False)
     except Exception as e:
         log(f"Ошибка на кнопке {act}: {e}")
-        bot.send_message(chat, f"Ошибка: {str(e)[-700:]}")
+        what = {"ly:asr": "Не получилось распознать голос.",
+                "fx:minus": "Не получилось отделить голос.",
+                "fx:vocals": "Не получилось отделить голос."}.get(act, "Не получилось обработать.")
+        bot.send_message(chat, f"⚠️ {what} Попробуй ещё раз или пришли другой трек.\n"
+                               "<i>Подробности — в окне бота на сервере.</i>", parse_mode="HTML")
     finally:
         if heavy:
             s["busy"] = False
