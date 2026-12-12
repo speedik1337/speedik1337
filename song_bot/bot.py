@@ -21,6 +21,7 @@ import json
 import time
 import html
 import shutil
+import threading
 import subprocess
 import configparser
 import urllib.parse
@@ -78,6 +79,7 @@ if not FFMPEG or not FFPROBE:
 
 WHISPER_MODEL = cfg.get("lyrics", "model", fallback="small").strip() or "small"
 WHISPER_LANG = cfg.get("lyrics", "language", fallback="").strip()
+WHISPER_BEAM = cfg.get("lyrics", "beam", fallback="3").strip() or "3"
 
 
 def find_python_with(module, *cfg_keys):
@@ -119,6 +121,13 @@ INT = {
 INT_ORDER = ["слабая", "средняя", "сильная"]
 XF = {"короткий": 3.0, "средний": 6.0, "длинный": 10.0}
 XF_ORDER = ["короткий", "средний", "длинный"]
+# быстрый, но качественный mp3
+MP3 = ["-c:a", "libmp3lame", "-b:a", "256k", "-compression_level", "7"]
+locks = {}
+
+
+def ulock(uid):
+    return locks.setdefault(uid, threading.Lock())
 
 
 # ======================= ffmpeg =======================
@@ -183,7 +192,7 @@ def _swap_base(s, out):
 def apply_filter(uid, af):
     s = sessions[uid]
     out = tmpname(uid)
-    run(["-i", s["base"], "-map", "0:a", "-af", af, "-c:a", "libmp3lame", "-b:a", "256k", out])
+    run(["-i", s["base"], "-map", "0:a", "-af", af, *MP3, out])
     _swap_base(s, out)
 
 
@@ -195,7 +204,7 @@ def apply_first_working(uid, variants, extra_out=None):
         out = tmpname(uid)
         try:
             run(["-i", s["base"], "-map", "0:a", "-af", af, *(extra_out or []),
-                 "-c:a", "libmp3lame", "-b:a", "256k", out])
+                 *MP3, out])
             _swap_base(s, out)
             return
         except Exception as e:
@@ -269,30 +278,74 @@ def do_effect(uid, name):
 
 # ======================= Demucs: голос / музыка =======================
 def separate(uid, src):
-    """Разделяет src на голос и музыку. Результат кешируется в сессии."""
-    s = sessions[uid]
-    st = s.get("stems")
-    if st and st["src"] == src and os.path.exists(st["vocals"]) and os.path.exists(st["no_vocals"]):
+    """Разделяет src на голос и музыку. Результат кешируется в сессии.
+    Один пользователь — одно разделение за раз (повторный вызов ждёт и берёт кеш)."""
+    with ulock(uid):
+        s = sessions[uid]
+        st = s.get("stems")
+        if st and st["src"] == src and os.path.exists(st["vocals"]) and os.path.exists(st["no_vocals"]):
+            return st
+        outdir = os.path.join(WORK, f"{uid}_sep")
+        shutil.rmtree(outdir, ignore_errors=True)
+        name = f"{uid}_sepin"
+        inp = os.path.join(WORK, name + ".wav")
+        run(["-i", src, "-ac", "2", "-ar", "44100", inp])
+        log("Demucs: отделяю вокал…")
+        s["progress"] = 0
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        p = subprocess.Popen(DEMUCS + ["-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
+                                       "--overlap", "0.1", "-o", outdir, inp],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+        tail = read_progress(p.stderr, s)
+        p.wait()
+        _rm(inp)
+        folder = os.path.join(outdir, "htdemucs", name)
+        if p.returncode != 0 or not os.path.exists(os.path.join(folder, "no_vocals.wav")):
+            raise RuntimeError("Demucs не смог обработать трек: " + tail[-600:])
+        st = {"src": src,
+              "no_vocals": os.path.join(folder, "no_vocals.wav"),
+              "vocals": os.path.join(folder, "vocals.wav")}
+        s["stems"] = st
+        s["progress"] = 100
         return st
-    outdir = os.path.join(WORK, f"{uid}_sep")
-    shutil.rmtree(outdir, ignore_errors=True)
-    name = f"{uid}_sepin"
-    inp = os.path.join(WORK, name + ".wav")
-    run(["-i", src, "-ac", "2", "-ar", "44100", inp])
-    log("Demucs: отделяю вокал…")
-    p = subprocess.run(DEMUCS + ["-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
-                                 "-o", outdir, inp],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    _rm(inp)
-    folder = os.path.join(outdir, "htdemucs", name)
-    if p.returncode != 0 or not os.path.exists(os.path.join(folder, "no_vocals.wav")):
-        err = p.stderr.decode("utf-8", "replace")[-600:]
-        raise RuntimeError("Demucs не смог обработать трек: " + err)
-    st = {"src": src,
-          "no_vocals": os.path.join(folder, "no_vocals.wav"),
-          "vocals": os.path.join(folder, "vocals.wav")}
-    s["stems"] = st
-    return st
+
+
+def read_progress(stream, s):
+    """Читает вывод нейросети, вытаскивает проценты (100%|███ или PROG:45) в s['progress']."""
+    buf, tail = b"", ""
+    while True:
+        ch = stream.read(1)
+        if not ch:
+            break
+        if ch in (b"\r", b"\n"):
+            line = buf.decode("utf-8", "replace")
+            buf = b""
+            m = re.search(r"PROG:(\d+)", line) or re.search(r"(\d{1,3})%\|", line)
+            if m:
+                s["progress"] = min(99, int(m.group(1)))
+            elif line.strip():
+                tail = (tail + "\n" + line)[-2000:]
+        else:
+            buf += ch
+    return tail
+
+
+def prefetch_stems(uid):
+    """Начинаем отделять голос заранее (когда открыли раздел «Вокал»)."""
+    s = sessions.get(uid)
+    if not (DEMUCS and s) or ulock(uid).locked():
+        return
+    st = s.get("stems")
+    src = st["src"] if st and s["base"] in (st.get("out_no_vocals"), st.get("out_vocals")) else s["base"]
+    if st and st["src"] == src:
+        return
+
+    def job():
+        try:
+            separate(uid, src)
+        except Exception as e:
+            log(f"Предзагрузка Demucs не удалась: {e}")
+    threading.Thread(target=job, daemon=True).start()
 
 
 def demucs_apply(uid, stem):
@@ -306,7 +359,7 @@ def demucs_apply(uid, stem):
         src = s["base"]
     st = separate(uid, src)
     out = tmpname(uid)
-    run(["-i", st[stem], "-c:a", "libmp3lame", "-b:a", "256k", out])
+    run(["-i", st[stem], *MP3, out])
     old = s["base"]
     s["base"] = out
     if old not in (st["src"], s.get("orig"), out):
@@ -324,7 +377,7 @@ def render(uid):
         args += ["-i", s["cover"]]
         maps = ["-map", "0:a", "-map", "1:0", "-c:v", "mjpeg",
                 "-metadata:s:v", "title=Album cover", "-disposition:v", "attached_pic"]
-    args += maps + ["-c:a", "libmp3lame", "-b:a", "256k", "-id3v2_version", "3"]
+    args += maps + ["-c:a", "copy", "-id3v2_version", "3"]
     if s.get("title"):
         args += ["-metadata", f"title={s['title']}"]
     if s.get("artist"):
@@ -339,9 +392,12 @@ def thumb_for(uid):
     if not s.get("cover"):
         return None
     t = os.path.join(WORK, f"{uid}_thumb.jpg")
+    if s.get("thumb_src") == s["cover"] and os.path.exists(t):
+        return t
     try:
         run(["-i", s["cover"], "-vf",
              "scale=320:320:force_original_aspect_ratio=increase,crop=320:320", "-q:v", "4", t])
+        s["thumb_src"] = s["cover"]
         return t if os.path.getsize(t) < 190000 else None
     except Exception:
         return None
@@ -356,17 +412,16 @@ def track_line(uid):
     s = sessions[uid]
     t = s.get("title") or "Без названия"
     a = s.get("artist")
-    return f"🎧 <b>{esc(t)}</b>" + (f"  ·  {esc(a)}" if a else "")
+    return f"🎧 <b>{esc(t)}</b>" + (f"\n{esc(a)}" if a else "")
 
 
 def caption(uid, note=""):
     s = sessions[uid]
-    lines = [track_line(uid)]
     applied = s.get("applied") or []
-    if applied:
-        lines.append("<i>" + esc(" → ".join(applied[-6:])) + "</i>")
+    chain = " → ".join(applied[-5:]) if applied else "оригинал"
+    lines = [track_line(uid),
+             f"<blockquote>⏱ {fmt_dur(probe_dur(s['base']))}   ·   {esc(chain)}</blockquote>"]
     if note:
-        lines.append("")
         lines.append(note)
     return "\n".join(lines)
 
@@ -410,20 +465,46 @@ def send_result(chat_id, uid, note="", keyboard=True):
         s["menu_msg"] = (chat_id, msg.message_id)
 
 
+def bar(pct, n=10):
+    k = max(0, min(n, round(pct / 100 * n)))
+    return "▰" * k + "▱" * (n - k) + f"  {pct}%"
+
+
 class Busy:
-    """Сообщение «обрабатываю…», которое само удаляется."""
-    def __init__(self, chat, text="⏳ Обрабатываю…", action="upload_audio"):
-        self.chat, self.text, self.action, self.msg = chat, text, action, None
+    """Сообщение «обрабатываю…» (с полоской прогресса), которое само удаляется."""
+    def __init__(self, chat, text="⏳ Обрабатываю…", action="upload_audio", uid=None):
+        self.chat, self.text, self.action, self.uid = chat, text, action, uid
+        self.msg, self.stop = None, threading.Event()
+
+    def _watch(self):
+        last = None
+        while not self.stop.wait(2.5):
+            s = sessions.get(self.uid) or {}
+            pct = s.get("progress")
+            try:
+                bot.send_chat_action(self.chat, self.action)
+                if pct is not None and pct != last and self.msg:
+                    bot.edit_message_text(f"{self.text}\n<code>{bar(pct)}</code>", self.chat,
+                                          self.msg.message_id, parse_mode="HTML")
+                    last = pct
+            except Exception:
+                pass
 
     def __enter__(self):
+        if self.uid in sessions:
+            sessions[self.uid]["progress"] = None
         try:
-            self.msg = bot.send_message(self.chat, self.text)
+            self.msg = bot.send_message(self.chat, self.text, parse_mode="HTML")
             bot.send_chat_action(self.chat, self.action)
         except Exception:
             pass
+        threading.Thread(target=self._watch, daemon=True).start()
         return self
 
     def __exit__(self, *a):
+        self.stop.set()
+        if self.uid in sessions:
+            sessions[self.uid]["progress"] = None
         if self.msg:
             try:
                 bot.delete_message(self.chat, self.msg.message_id)
@@ -433,10 +514,20 @@ class Busy:
 
 
 # ======================= меню =======================
+def btn(t, d, style=None):
+    if style:
+        try:
+            return types.InlineKeyboardButton(t, callback_data=d, style=style)
+        except TypeError:       # старая версия библиотеки — без цвета
+            pass
+    return types.InlineKeyboardButton(t, callback_data=d)
+
+
 def kb(rows):
+    """rows: [[(текст, данные[, цвет]), ...], ...]   цвет: primary / success / danger"""
     m = types.InlineKeyboardMarkup()
     for row in rows:
-        m.row(*[types.InlineKeyboardButton(t, callback_data=d) for t, d in row])
+        m.row(*[btn(*b) for b in row])
     return m
 
 
@@ -447,33 +538,33 @@ def menu(uid=None, page="main"):
     s = sessions.get(uid, {}) if uid else {}
     if page == "fx":
         return kb([
-            [("Slowed", "fx:slowed"), ("Speed up", "fx:speed"), ("8D", "fx:d8")],
-            [("Бас", "fx:bass"), ("Reverb", "fx:reverb"), ("Громкость", "fx:norm")],
+            [("🐌 Slowed", "fx:slowed"), ("⚡ Speed up", "fx:speed"), ("🎧 8D", "fx:d8")],
+            [("🔊 Бас", "fx:bass"), ("🌊 Reverb", "fx:reverb"), ("📈 Громче", "fx:norm")],
             [("EQ басы", "fx:eq_bass"), ("EQ голос", "fx:eq_voice"), ("EQ высокие", "fx:eq_treble")],
             [(f"Сила  ·  {s.get('intensity', 'средняя')}", "o:int")],
             [BACK],
         ])
     if page == "vocal":
         return kb([
-            [("Минус  ·  без голоса", "fx:minus")],
-            [("Акапелла  ·  только голос", "fx:vocals")],
+            [("🎹  Минус — без голоса", "fx:minus", "primary")],
+            [("🎙  Акапелла — только голос", "fx:vocals", "primary")],
             [BACK],
         ])
     if page == "merge":
         return kb([
-            [("Склеить подряд", "m:merge"), ("Мэшап внахлёст", "m:mash")],
+            [("Склеить подряд", "m:merge", "primary"), ("Мэшап внахлёст", "m:mash", "primary")],
             [(f"Переход  ·  {s.get('xf', 'средний')}", "o:xf")],
             [BACK],
         ])
     if page == "tags":
         return kb([
-            [("Название", "t:title"), ("Исполнитель", "t:artist")],
-            [("Обложка", "t:cover")],
+            [("📝  Название", "t:title"), ("👤  Исполнитель", "t:artist")],
+            [("🖼  Обложка", "t:cover")],
             [BACK],
         ])
     if page == "export":
         return kb([
-            [("Голосовое", "x:voice"), ("Кружок", "x:note")],
+            [("🎙  Голосовое", "x:voice", "primary"), ("⭕  Кружок", "x:note", "primary")],
             [BACK],
         ])
     return kb([
@@ -481,7 +572,7 @@ def menu(uid=None, page="main"):
         [("✂️  Обрезать", "do:trim"), ("📜  Текст", "do:lyrics")],
         [("🔗  Склейка", "n:merge"), ("🏷  Теги", "n:tags")],
         [("📤  Экспорт", "n:export"), ("↺  Сброс", "do:reset")],
-        [("✓  Готово", "do:done")],
+        [("✓  Готово", "do:done", "success")],
     ])
 
 
@@ -497,7 +588,7 @@ def show_page(c, uid, page):
 def prompt(chat, uid, text, mode):
     sessions[uid]["await"] = mode
     bot.send_message(chat, text, parse_mode="HTML",
-                     reply_markup=kb([[("Отмена", "do:cancel")]]))
+                     reply_markup=kb([[("Отмена", "do:cancel", "danger")]]))
 
 
 # ======================= приём аудио =======================
@@ -512,7 +603,7 @@ def download_as_mp3(uid, file_id, fname):
         f.write(data)
     out = tmpname(uid)
     try:
-        run(["-i", tmp, "-map", "0:a", "-c:a", "libmp3lame", "-b:a", "256k", out])
+        run(["-i", tmp, "-map", "0:a", *MP3, out])
     finally:
         _rm(tmp)
     return out
@@ -543,16 +634,22 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
     base = os.path.join(WORK, f"{uid}_orig.mp3")
     shutil.move(orig, base)
     g_artist, g_title, _ = guess_from_fname(fname)
+    title = title or read_tag(base, "title") or g_title
+    artist = artist or read_tag(base, "artist") or g_artist
+    # «Исполнитель - Песня / OST …» в названии → разделяем (это точнее, чем канал-загрузчик)
+    t_artist, t_title, _ = parse_name(title)
+    if t_artist:
+        artist, title = t_artist, t_title
+    elif t_title:
+        title = t_title
     sessions[uid] = {
         "orig": base, "base": base, "fname": fname,
-        "title": title or read_tag(base, "title") or g_title,
-        "artist": artist or read_tag(base, "artist") or g_artist,
+        "title": title, "artist": artist,
         "cover": None, "await": None, "intensity": "средняя", "xf": "средний",
         "applied": [], "dur": probe_dur(base), "menu_msg": None,
     }
     s = sessions[uid]
-    msg = bot.send_message(chat, f"{track_line(uid)}\n<i>{fmt_dur(s['dur'])}</i>\n\nВыбери раздел 👇",
-                           parse_mode="HTML", reply_markup=menu(uid))
+    msg = bot.send_message(chat, caption(uid), parse_mode="HTML", reply_markup=menu(uid))
     s["menu_msg"] = (chat, msg.message_id)
 
 
@@ -664,7 +761,7 @@ def do_trim(message, txt):
     out = tmpname(uid)
     try:
         run(["-ss", str(start), "-to", str(end), "-i", s["base"],
-             "-map", "0:a", "-c:a", "libmp3lame", "-b:a", "256k", out])
+             "-map", "0:a", *MP3, out])
     except Exception as e:
         bot.reply_to(message, f"Не удалось обрезать: {e}")
         return
@@ -680,9 +777,15 @@ GENERIC_NAMES = {"voice", "audio", "track", "song", "unknown", "music", "record"
 
 
 def guess_from_fname(fname):
-    """«Artist - Title (Official Video).mp3» → ('Artist', 'Title', 'Artist Title')."""
-    n = os.path.splitext(os.path.basename(fname or ""))[0]
+    """«Artist - Title (Official Video).mp3» → ('Artist', 'Title', 'Artist - Title')."""
+    return parse_name(os.path.splitext(os.path.basename(fname or ""))[0])
+
+
+def parse_name(n):
+    """«Artist - Title / OST … (Official Video)» → ('Artist', 'Title', 'Artist - Title')."""
+    n = n or ""
     n = re.sub(r"_+", " ", n)
+    n = re.split(r"\s+[/|]\s+", n)[0]
     n = re.sub(r"[\(\[][^\)\]]*(official|video|audio|lyric|клип|премьера|music|mv|hd|4k|remaster)"
                r"[^\)\]]*[\)\]]", "", n, flags=re.I)
     n = re.sub(r"\s+", " ", n).strip(" -–—.")
@@ -760,7 +863,8 @@ def text_chunks(text, limit=3800):
 def send_long(chat, header, text, markup=None):
     parts = text_chunks(text.strip())
     for i, part in enumerate(parts):
-        body = (header + "\n\n" if i == 0 else "") + esc(part.rstrip())
+        body = (header + "\n" if i == 0 else "") + \
+            "<blockquote expandable>" + esc(part.rstrip()) + "</blockquote>"
         bot.send_message(chat, body, parse_mode="HTML",
                          reply_markup=markup if i == len(parts) - 1 else None)
 
@@ -768,14 +872,14 @@ def send_long(chat, header, text, markup=None):
 def lyrics_kb(uid, found):
     row = [("✏️  Другой запрос", "ly:ask")]
     if WHISPER and uid in sessions:
-        row.append(("🎙  По голосу", "ly:asr"))
+        row.append(("🎙  По голосу", "ly:asr", "primary"))
     return kb([row])
 
 
 def send_lyrics(chat, uid, query=None):
     s = sessions.get(uid)
     if query:
-        artist, title, q = guess_from_fname(query + ".x")
+        artist, title, q = parse_name(query)
         q = query
     elif s:
         artist, title = s.get("artist") or "", s.get("title") or ""
@@ -792,7 +896,7 @@ def send_lyrics(chat, uid, query=None):
     res = lrclib_find(artist, title, q, dur)
     if res:
         head = "📜 <b>" + esc(res["title"]) + "</b>" + \
-               (f"  ·  {esc(res['artist'])}" if res["artist"] else "")
+               (f"\n{esc(res['artist'])}" if res["artist"] else "")
         send_long(chat, head, res["text"], lyrics_kb(uid, True))
         return
     no_name(chat, uid, " ".join(x for x in (artist, title) if x) or q)
@@ -813,31 +917,37 @@ def no_name(chat, uid, what=""):
 
 def transcribe_track(chat, uid):
     s = sessions[uid]
-    note = "🎙 Слушаю вокал… это займёт несколько минут."
-    with Busy(chat, note, "typing"):
-        src = s["orig"]
-        if DEMUCS:
+    src = s["orig"]
+    if DEMUCS:
+        with Busy(chat, "🎙 <b>Шаг 1/2</b> · отделяю голос", "typing", uid):
             try:
                 src = separate(uid, s["orig"])["vocals"]   # чистый голос → точнее
             except Exception as e:
                 log(f"Demucs для текста не сработал, распознаю по миксу: {e}")
+    step = "<b>Шаг 2/2</b> · " if DEMUCS else ""
+    with Busy(chat, f"🎙 {step}записываю слова", "typing", uid):
         wav = os.path.join(WORK, f"{uid}_asr.wav")
         run(["-i", src, "-ac", "1", "-ar", "16000", wav])
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        cmd = WHISPER + [TRANSCRIBE, wav, WHISPER_MODEL] + ([WHISPER_LANG] if WHISPER_LANG else [])
+        cmd = WHISPER + [TRANSCRIBE, wav, WHISPER_MODEL, WHISPER_LANG or "auto", WHISPER_BEAM]
         log("Whisper: распознаю текст…")
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        holder = {}
+        th = threading.Thread(target=lambda: holder.update(out=p.stdout.read()), daemon=True)
+        th.start()
+        tail = read_progress(p.stderr, s)
+        p.wait(); th.join()
         _rm(wav)
     if p.returncode != 0:
-        raise RuntimeError("Whisper не смог: " + p.stderr.decode("utf-8", "replace")[-500:])
-    out = p.stdout.decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError("Whisper не смог: " + tail[-500:])
+    out = holder.get("out", b"").decode("utf-8", "replace").strip().splitlines()
     lang = out[0].replace("LANG:", "").strip() if out and out[0].startswith("LANG:") else "?"
     text = "\n".join(out[1:]).strip()
     if not text:
         bot.send_message(chat, "Голос не распознан — возможно, в треке нет вокала.")
         return
-    head = (f"🎙 <b>{esc(s.get('title') or 'Текст по голосу')}</b>  ·  язык: {esc(lang)}\n"
-            "<i>Автоматическая расшифровка — возможны ошибки</i>")
+    head = (f"🎙 <b>{esc(s.get('title') or 'Текст по голосу')}</b>\n"
+            f"<i>распознано нейросетью · язык: {esc(lang)} · возможны ошибки</i>")
     send_long(chat, head, text)
 
 
@@ -867,7 +977,7 @@ def do_merge(message, second_path, mode="merge"):
             tmp = tmpname(uid)
             try:
                 run(["-i", b, "-filter:a", f"atempo={factor:.4f}",
-                     "-c:a", "libmp3lame", "-b:a", "256k", tmp])
+                     *MP3, tmp])
                 bfix = tmp
                 info.append(f"темп {bb:.0f}→{ba:.0f}")
             except Exception:
@@ -879,14 +989,14 @@ def do_merge(message, second_path, mode="merge"):
             run(["-i", a, "-i", bfix, "-filter_complex",
                  "[0:a]volume=1[x];[1:a]volume=0.85[y];"
                  "[x][y]amix=inputs=2:duration=longest:normalize=0,dynaudnorm",
-                 "-c:a", "libmp3lame", "-b:a", "256k", out])
+                 *MP3, out])
             head = "мэшап"
         else:
             da, db = probe_dur(a), probe_dur(bfix)
             xf = max(1.5, min(XF[s.get("xf", "средний")], da / 2, db / 2))
             run(["-i", a, "-i", bfix, "-filter_complex",
                  f"[0:a][1:a]acrossfade=d={xf:.1f}:c1=tri:c2=tri",
-                 "-c:a", "libmp3lame", "-b:a", "256k", out])
+                 *MP3, out])
             head = f"склейка {xf:.0f}с"
     except Exception as e:
         bot.send_message(message.chat.id, f"Не удалось: {e}")
@@ -946,11 +1056,20 @@ def on_cb(c):
         return
     s = sessions[uid]
     kind, _, arg = act.partition(":")
+    if ":" not in act:      # кнопки из старой версии бота
+        bot.answer_callback_query(c.id, "Это старое меню — пришли песню заново 🙂")
+        try:
+            bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        return
 
     # мгновенные действия — без лишних сообщений
     if kind == "n":
         bot.answer_callback_query(c.id)
         show_page(c, uid, arg)
+        if arg == "vocal":
+            prefetch_stems(uid)     # нейросеть начинает работу заранее
         return
     if kind == "o":
         if arg == "int":
@@ -973,12 +1092,18 @@ def on_cb(c):
                                         "запусти install_lyrics.bat.", show_alert=True)
         return
 
+    heavy = kind in ("fx", "x") or act == "ly:asr"
+    if heavy and s.get("busy"):
+        bot.answer_callback_query(c.id, "⏳ Подожди, ещё обрабатываю прошлое действие")
+        return
     bot.answer_callback_query(c.id)
+    if heavy:
+        s["busy"] = True
     try:
         if kind == "fx" and arg in FX_NAMES:
             slow = arg in ("minus", "vocals") and DEMUCS
-            text = "⏳ Нейросеть отделяет голос от музыки… 1–4 минуты" if slow else "⏳ Обрабатываю…"
-            with Busy(chat, text):
+            text = "🎤 <b>Отделяю голос от музыки</b>" if slow else "⏳ Обрабатываю…"
+            with Busy(chat, text, uid=uid if slow else None):
                 lbl = do_effect(uid, arg)
             if lbl:
                 s["applied"].append(lbl)
@@ -1034,6 +1159,9 @@ def on_cb(c):
     except Exception as e:
         log(f"Ошибка на кнопке {act}: {e}")
         bot.send_message(chat, f"Ошибка: {str(e)[-700:]}")
+    finally:
+        if heavy:
+            s["busy"] = False
 
 
 def main():

@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 Распознавание текста песни по голосу (faster-whisper). Запускается ботом
-в отдельном Python 3.12:   python transcribe.py <audio.wav> [model] [language]
-Печатает:  LANG:<код языка>  и дальше строки текста.
+в отдельном Python 3.12:   python transcribe.py <audio.wav> [model] [language|auto] [beam]
+stdout:  LANG:<код языка>  и дальше строки текста.   stderr:  PROG:<проценты>
 """
+import os
 import sys
 
 try:
@@ -17,13 +18,17 @@ from faster_whisper import WhisperModel
 def main():
     path = sys.argv[1]
     size = sys.argv[2] if len(sys.argv) > 2 else "small"
-    lang = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else None
-    model = WhisperModel(size, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(path, language=lang, beam_size=5, vad_filter=True,
+    lang = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] not in ("", "auto") else None
+    beam = int(sys.argv[4]) if len(sys.argv) > 4 else 3
+    model = WhisperModel(size, device="cpu", compute_type="int8",
+                         cpu_threads=os.cpu_count() or 2)
+    segments, info = model.transcribe(path, language=lang, beam_size=beam, vad_filter=True,
                                       condition_on_previous_text=False)
     print(f"LANG:{info.language}", flush=True)
+    total = info.duration or 1
     last = None
     for seg in segments:
+        print(f"PROG:{min(99, int(seg.end / total * 100))}", file=sys.stderr, flush=True)
         line = seg.text.strip()
         if line and line != last:      # убираем повторы-«залипания»
             print(line, flush=True)
