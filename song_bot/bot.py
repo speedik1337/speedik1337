@@ -126,9 +126,13 @@ def log(m):
 
 
 INT = {
-    "слабая":  {"slow": 0.92, "fast": 1.12, "bass": 5,  "rev": (0.8, 0.88, 500, 0.25), "pan": 0.05},
-    "средняя": {"slow": 0.85, "fast": 1.22, "bass": 8,  "rev": (0.8, 0.90, 800, 0.40), "pan": 0.08},
-    "сильная": {"slow": 0.78, "fast": 1.35, "bass": 12, "rev": (0.85, 0.92, 1200, 0.5), "pan": 0.12},
+    # rev — реверберация из коротких отражений (объём зала без отдельных повторов эха)
+    "слабая":  {"slow": 0.92, "fast": 1.12, "bass": 5, "pan": 0.05,
+                "rev": (1.0, 0.85, "40|65|95", "0.25|0.18|0.12")},
+    "средняя": {"slow": 0.85, "fast": 1.22, "bass": 8, "pan": 0.08,
+                "rev": (1.0, 0.8, "35|60|90|130|180", "0.32|0.26|0.2|0.15|0.1")},
+    "сильная": {"slow": 0.78, "fast": 1.35, "bass": 12, "pan": 0.12,
+                "rev": (1.0, 0.75, "30|55|85|120|165|220", "0.38|0.32|0.26|0.2|0.15|0.1")},
 }
 INT_ORDER = ["слабая", "средняя", "сильная"]
 XF = {"короткий": 3.0, "средний": 6.0, "длинный": 10.0}
@@ -557,8 +561,8 @@ def fmt_dur(sec):
 def track_line(uid):
     s = sessions[uid]
     t = s.get("title") or "Без названия"
-    a = s.get("artist")
-    return f"🎧 <b>{esc(t)}</b>" + (f"\n{esc(a)}" if a else "")
+    a = s.get("artist") or "Неизвестный исполнитель"
+    return f"🎧  <b>{esc(t)}</b>\n👤  {esc(a)}"
 
 
 def caption(uid, note=""):
@@ -566,7 +570,7 @@ def caption(uid, note=""):
     applied = s.get("applied") or []
     chain = " → ".join(applied[-5:]) if applied else "оригинал"
     lines = [track_line(uid),
-             f"<blockquote>⏱ {fmt_dur(probe_dur(s['base']))}   ·   {esc(chain)}</blockquote>"]
+             f"<blockquote>⏱  {fmt_dur(probe_dur(s['base']))}     🎚  {esc(chain)}</blockquote>"]
     if note:
         lines.append(note)
     return "\n".join(lines)
@@ -677,7 +681,7 @@ def kb(rows):
     return m
 
 
-BACK = ("‹  Назад", "n:main")
+BACK = ("←  Назад в меню", "n:main")
 
 
 def menu(uid=None, page="main"):
@@ -687,7 +691,7 @@ def menu(uid=None, page="main"):
             [("🐌 Slowed", "fx:slowed"), ("⚡ Speed up", "fx:speed"), ("🎧 8D", "fx:d8")],
             [("🔊 Бас", "fx:bass"), ("🌊 Reverb", "fx:reverb"), ("📈 Громче", "fx:norm")],
             [("EQ басы", "fx:eq_bass"), ("EQ голос", "fx:eq_voice"), ("EQ высокие", "fx:eq_treble")],
-            [(f"Сила  ·  {s.get('intensity', 'средняя')}", "o:int")],
+            [(f"⚙️  Сила: {s.get('intensity', 'средняя')}", "o:int", "primary")],
             [BACK],
         ])
     if page == "vocal":
@@ -699,7 +703,7 @@ def menu(uid=None, page="main"):
     if page == "merge":
         return kb([
             [("Склеить подряд", "m:merge", "primary"), ("Мэшап внахлёст", "m:mash", "primary")],
-            [(f"Переход  ·  {s.get('xf', 'средний')}", "o:xf")],
+            [(f"↔️  Переход: {s.get('xf', 'средний')}", "o:xf")],
             [BACK],
         ])
     if page == "tags":
@@ -714,11 +718,11 @@ def menu(uid=None, page="main"):
             [BACK],
         ])
     return kb([
-        [("🎚  Эффекты", "n:fx"), ("🎤  Вокал", "n:vocal")],
+        [("🎚  Эффекты", "n:fx", "primary"), ("🎹  Вокал", "n:vocal", "primary")],
         [("✂️  Обрезать", "do:trim"), ("📜  Текст", "do:lyrics")],
         [("🔗  Склейка", "n:merge"), ("🏷  Теги", "n:tags")],
         [("📤  Экспорт", "n:export"), ("↶  Отменить", "do:undo")],
-        [("↺  Сброс", "do:reset"), ("✓  Готово", "do:done", "success")],
+        [("↺  Сброс", "do:reset", "danger"), ("✅  Готово", "do:done", "success")],
     ])
 
 
@@ -1022,7 +1026,13 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
         _rm(orig)
         bot.reply_to(message, "⏳ Подожди, ещё обрабатываю прошлый трек")
         return
-    cleanup_user(uid, keep=(orig,))
+    start_session(chat, uid, orig, fname, title, artist)
+
+
+def start_session(chat, uid, orig, fname, title="", artist="", cover=None):
+    """Новый трек в редакторе (из присланного файла или из поиска)."""
+    keep = (orig, cover) if cover else (orig,)
+    cleanup_user(uid, keep=keep)
     count(uid, "tracks")
     base = os.path.join(WORK, f"{uid}_orig.mp3")
     shutil.move(orig, base)
@@ -1038,7 +1048,7 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
     sessions[uid] = {
         "orig": base, "base": base, "fname": fname,
         "title": title, "artist": artist,
-        "cover": None, "await": None, "intensity": "средняя", "xf": "средний",
+        "cover": cover, "await": None, "intensity": "средняя", "xf": "средний",
         "applied": [], "dur": probe_dur(base), "menu_msg": None, "hist": [],
     }
     s = sessions[uid]
@@ -1096,17 +1106,71 @@ def on_photo(message):
     send_result(message.chat.id, uid, "✓ Обложка")
 
 
-START_TEXT = (
-    "<b>Music Editor</b>\n"
-    "Пришли песню — mp3, m4a, wav или голосовое.\n\n"
-    "🎚  Slowed · Speed up · 8D · Бас · Reverb · EQ\n"
-    "🎤  Минус и акапелла\n"
-    "✂️  Обрезка · 🏷 название, исполнитель, обложка\n"
-    "🔗  Склейка и мэшап двух треков\n"
-    "📜  Текст песни — любой язык\n"
-    "📤  Голосовое и кружок\n\n"
-    "<i>Или просто напиши «Исполнитель - Название» — пришлю текст песни.</i>"
-)
+WELCOME_IMG = os.path.join(HERE, "assets", "welcome.jpg")
+_welcome_file_id = [None]
+
+
+def welcome_text(user):
+    name = esc((user.first_name or "друг").strip())
+    return (
+        f"<b>Привет, {name}!</b> 👋\n"
+        "Я — <b>Music Editor</b>, студия обработки музыки прямо в Telegram.\n\n"
+        "<blockquote>🎵 <b>Пришли песню</b> — mp3, m4a, wav или голосовое,\n"
+        "и выбирай, что с ней сделать.</blockquote>\n"
+        "🎚  <b>Эффекты</b> · Slowed, Speed up, 8D, Bass, Reverb\n"
+        "🎹  <b>Минус и акапелла</b> · нейросеть\n"
+        "📜  <b>Текст песни</b> · на любом языке\n"
+        "✂️  <b>Обрезка, обложка, теги, склейка</b>\n"
+        "📤  <b>Голосовое и кружок</b>"
+    )
+
+
+def welcome_kb():
+    return kb([
+        [("🎵  Как начать", "w:how", "primary"), ("✨  Что умею", "w:about", "primary")],
+        [("📜  Текст песни", "w:lyrics"), ("🎛  Студия", "w:studio")],
+    ])
+
+
+def send_welcome(chat, user):
+    cap, markup = welcome_text(user), welcome_kb()
+    try:
+        if _welcome_file_id[0]:
+            bot.send_photo(chat, _welcome_file_id[0], caption=cap, parse_mode="HTML", reply_markup=markup)
+            return
+        if os.path.exists(WELCOME_IMG):
+            with open(WELCOME_IMG, "rb") as f:
+                m = bot.send_photo(chat, f, caption=cap, parse_mode="HTML", reply_markup=markup)
+            _welcome_file_id[0] = m.photo[-1].file_id      # дальше — без повторной загрузки
+            return
+    except Exception as e:
+        log(f"Баннер не отправился: {e}")
+    bot.send_message(chat, cap, parse_mode="HTML", reply_markup=markup)
+
+
+WELCOME_PAGES = {
+    "how": ("🎵 <b>Как начать</b>\n\n"
+            "<b>1.</b> Отправь песню файлом или перешли из любого чата\n"
+            "<b>2.</b> Под треком появится меню — выбери раздел\n"
+            "<b>3.</b> Каждый эффект присылает новый трек; эффекты складываются\n"
+            "<b>4.</b> Ошибся — <b>↶ Отменить</b>; всё заново — <b>↺ Сброс</b>\n"
+            "<b>5.</b> Готово — сохрани трек из чата\n\n"
+            "<i>Лимит Telegram для ботов — файлы до 20 МБ.</i>"),
+    "about": ("✨ <b>Что я умею</b>\n\n"
+              "🐌 <b>Slowed</b> — медленнее и глубже, с объёмом\n"
+              "⚡ <b>Speed up</b> — быстрее и выше (nightcore)\n"
+              "🎧 <b>8D</b> — звук кружит вокруг головы (в наушниках)\n"
+              "🔊 <b>Bass</b> · 🌊 <b>Reverb</b> · 📈 <b>Громче</b> · 🎛 <b>EQ</b>\n"
+              "🎹 <b>Минус</b> — убираю голос, остаётся музыка\n"
+              "🎙 <b>Акапелла</b> — только голос, без музыки\n"
+              "📜 <b>Текст</b> — из базы или распознаю по голосу\n"
+              "🔗 <b>Склейка</b> и <b>мэшап</b> двух песен\n"
+              "📤 <b>Голосовое</b> и <b>кружок</b> из трека"),
+    "lyrics": ("📜 <b>Текст песни</b>\n\n"
+               "Напиши в чат: <code>Исполнитель - Название</code>\n"
+               "Например: <code>Konsta - Ruhim mening</code>\n\n"
+               "<i>Или пришли саму песню и нажми «📜 Текст».</i>"),
+}
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
@@ -1116,7 +1180,7 @@ def on_text(message):
     txt = (message.text or "").strip()
     touch(message.from_user)
     if txt.startswith("/start") or txt.startswith("/help"):
-        bot.send_message(chat, START_TEXT, parse_mode="HTML")
+        send_welcome(chat, message.from_user)
         send_studio_button(chat, uid)
         return
     if txt.startswith("/"):
@@ -1522,7 +1586,8 @@ def studio_url(uid):
     q = {"n": int(bool(DEMUCS)), "w": int(bool(WHISPER))}
     if s:
         q.update(t=(s.get("title") or "")[:60], a=(s.get("artist") or "")[:60],
-                 d=fmt_dur(s.get("dur")), i=s.get("intensity", "средняя"))
+                 d=fmt_dur(s.get("dur")), i=s.get("intensity", "средняя"),
+                 h=" → ".join((s.get("applied") or [])[-4:])[:80])
     return WEBAPP_URL + ("&" if "?" in WEBAPP_URL else "?") + urllib.parse.urlencode(q)
 
 
@@ -1597,6 +1662,17 @@ def on_cb(c):
             bot.answer_callback_query(c.id)
         return
 
+    if act.startswith("w:"):
+        bot.answer_callback_query(c.id)
+        page = act[2:]
+        if page == "studio":
+            if WEBAPP_URL.startswith("https://"):
+                send_studio_button(chat, uid)
+            else:
+                bot.send_message(chat, "🎛 Студия скоро появится. А пока — всё доступно кнопками под треком.")
+        elif page in WELCOME_PAGES:
+            bot.send_message(chat, WELCOME_PAGES[page], parse_mode="HTML")
+        return
     if act == "ly:ask" and uid not in sessions:
         bot.answer_callback_query(c.id)
         bot.send_message(chat, "Напиши: <code>Исполнитель - Название</code>", parse_mode="HTML")
