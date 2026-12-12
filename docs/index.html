@@ -243,6 +243,7 @@ function render(){
   });
   document.querySelectorAll("#vocal .fx").forEach(d => { d.classList.toggle("on", d.dataset.k === vocal); d.querySelector(".badge").textContent = "✓"; });
   document.querySelectorAll("#seg button").forEach(b => b.classList.toggle("on", b.dataset.v === inten));
+  const ic = $("ichip"); if (ic) ic.textContent = `⚙️ ${inten}`;
   const all = (vocal ? [vocal] : []).concat(chain);
   $("chain").innerHTML = all.length
     ? all.map(k => `<span class="c">${NAME[k]}</span>`).join(`<span class="arr">→</span>`) + `<span class="x" id="clr">✕</span>`
@@ -284,15 +285,21 @@ async function loadLyrics(){
       (WHISPER ? " или распознает по голосу." : ".") + `</div>`;
   }
 }
-$("copy").onclick = () => { if (lyrText && navigator.clipboard) { navigator.clipboard.writeText(lyrText); tg ? tg.showAlert("Текст скопирован ✓") : 0; } };
+$("copy").onclick = () => {
+  if (!lyrText) return;
+  const ok = () => { try { tg ? tg.showAlert("Текст скопирован ✓") : 0; } catch(e){} };
+  const old = () => { const t = document.createElement("textarea"); t.value = lyrText; document.body.appendChild(t);
+    t.select(); try { document.execCommand("copy"); ok(); } catch(e){} t.remove(); };
+  navigator.clipboard ? navigator.clipboard.writeText(lyrText).then(ok, old) : old();
+};
 $("tochat").onclick = () => send({act:"lyrics"});
 
 // шапка
 if (HAS) {
   $("tt").textContent = P.get("t") || "Без названия";
   $("ta").textContent = P.get("a") || "Неизвестный исполнитель";
-  const chips = [`⏱ ${P.get("d")}`, `⚙️ ${inten}`].concat(P.get("h") ? [`🎚 ${P.get("h")}`] : []);
-  $("chips").innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join("");
+  const chips = [`⏱ ${P.get("d")}`].concat(P.get("h") ? [`🎚 ${P.get("h")}`] : []);
+  $("chips").innerHTML = chips.map(c => `<span class="chip">${esc(c)}</span>`).join("") + `<span class="chip" id="ichip"></span>`;
 } else {
   $("chips").innerHTML = `<span class="chip">mp3 · m4a · wav</span><span class="chip">до 20 МБ</span>`;
 }
