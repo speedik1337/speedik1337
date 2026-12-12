@@ -282,6 +282,13 @@ def undo(uid):
 def run(args):
     p = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", *args],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != 0 and "-compression_level" in args:
+        # на некоторых сборках ffmpeg эта настройка mp3 не поддерживается — пробуем без неё
+        i = args.index("-compression_level")
+        if MP3[-2:] == ["-compression_level", "7"]:
+            del MP3[-2:]
+            log("ffmpeg: отключаю -compression_level (не поддерживается этой версией)")
+        return run(args[:i] + args[i + 2:])
     if p.returncode != 0:
         raise RuntimeError(p.stderr.decode("utf-8", "replace")[-400:])
 
@@ -602,16 +609,41 @@ def send_result(chat_id, uid, note="", keyboard=True):
               title=s.get("title") or None, performer=s.get("artist") or None,
               reply_markup=menu(uid) if keyboard else None)
     msg = None
-    try:
-        with open(out, "rb") as f:
-            if th:
-                with open(th, "rb") as tf:
-                    msg = bot.send_audio(chat_id, f, thumbnail=tf, **kw)
-            else:
-                msg = bot.send_audio(chat_id, f, **kw)
-    except TypeError:
-        with open(out, "rb") as f:
-            msg = bot.send_audio(chat_id, f, **kw)
+    size_mb = os.path.getsize(out) / 1048576
+    if size_mb > 49:
+        bot.send_message(chat_id, f"⚠️ Трек получился {size_mb:.0f} МБ — Telegram не даёт ботам "
+                                  "отправлять файлы больше 50 МБ. Обрежь его (✂️).")
+        return
+    # 1) красиво: обложка + подпись;  2) попроще;  3) файлом — чтобы трек дошёл в любом случае
+    attempts = [dict(kw, thumb=th), dict(kw, thumb=None),
+                dict(kw, thumb=None, caption=re.sub(r"<[^>]+>", "", kw["caption"]), parse_mode=None)]
+    last = None
+    for a in attempts:
+        thp = a.pop("thumb")
+        try:
+            with open(out, "rb") as f:
+                if thp:
+                    with open(thp, "rb") as tf:
+                        try:
+                            msg = bot.send_audio(chat_id, f, thumbnail=tf, timeout=120, **a)
+                        except TypeError:
+                            f.seek(0)
+                            msg = bot.send_audio(chat_id, f, timeout=120, **a)
+                else:
+                    msg = bot.send_audio(chat_id, f, timeout=120, **a)
+            break
+        except Exception as e:
+            last = e
+            log(f"Telegram не принял трек ({e}), пробую по-другому…")
+    if msg is None:
+        try:
+            with open(out, "rb") as f:
+                msg = bot.send_document(chat_id, f, caption=re.sub(r"<[^>]+>", "", kw["caption"])[:1000],
+                                        reply_markup=kw["reply_markup"], timeout=120,
+                                        visible_file_name=(s.get("title") or "track") + ".mp3")
+        except Exception as e:
+            log(f"Не смог отправить трек: {last} / {e}")
+            raise
     if msg is not None and keyboard:
         s["menu_msg"] = (chat_id, msg.message_id)
 
