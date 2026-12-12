@@ -7,92 +7,71 @@
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root{
-    --bg:#0f0b18; --card:#1a1426; --card2:#221a33; --text:#f4f1fa; --muted:#9a90ad;
+    --bg:#0f0b18; --card:#1a1426; --card2:#251c37; --text:#f4f1fa; --muted:#9a90ad;
     --line:rgba(255,255,255,.07); --a1:#8b5cf6; --a2:#ec4899;
     --grad:linear-gradient(135deg,var(--a1),var(--a2));
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;background:var(--bg);color:var(--text);
-    font:15px/1.35 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif}
-  body{padding:16px 16px 110px}
-  .head{display:flex;align-items:center;gap:12px;margin:4px 0 18px}
-  .logo{width:44px;height:44px;border-radius:14px;background:var(--grad);display:grid;place-items:center;
-    box-shadow:0 8px 24px rgba(139,92,246,.35)}
-  .head h1{margin:0;font-size:20px;letter-spacing:-.2px}
-  .head p{margin:2px 0 0;color:var(--muted);font-size:13px}
+    font:14px/1.3 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif}
+  body{padding:12px 12px 84px}
 
-  .track{display:flex;gap:14px;align-items:center;padding:14px;border-radius:20px;
-    background:linear-gradient(135deg,rgba(139,92,246,.22),rgba(236,72,153,.14));border:1px solid var(--line)}
-  .cover{width:58px;height:58px;flex:none;border-radius:16px;background:var(--grad);display:grid;place-items:center}
-  .track b{display:block;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .track span{color:var(--muted);font-size:13px}
+  .track{display:flex;gap:10px;align-items:center;padding:8px 10px 8px 8px;border-radius:16px;
+    background:linear-gradient(135deg,rgba(139,92,246,.22),rgba(236,72,153,.12));border:1px solid var(--line)}
+  .cover{width:40px;height:40px;flex:none;border-radius:12px;background:var(--grad);display:grid;place-items:center}
   .track .meta{min-width:0;flex:1}
-  .chip{flex:none;font-size:12px;color:var(--text);background:rgba(255,255,255,.08);padding:5px 10px;border-radius:99px}
+  .track b{display:block;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .track span{display:block;color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chip{flex:none;font-size:11.5px;background:rgba(255,255,255,.08);padding:4px 8px;border-radius:99px}
 
-  h2{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);margin:24px 4px 10px}
-  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-  .fx{position:relative;padding:14px 8px 12px;border-radius:18px;background:var(--card);border:1.5px solid transparent;
-    text-align:center;cursor:pointer;transition:transform .12s, border-color .15s, background .15s;user-select:none}
+  .bar{display:flex;align-items:center;justify-content:space-between;margin:14px 2px 7px}
+  h2{margin:0;font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:.7px;color:var(--muted)}
+  .seg{display:flex;background:var(--card);border-radius:9px;padding:2px}
+  .seg button{border:0;background:none;color:var(--muted);font:600 11.5px inherit;padding:4px 9px;border-radius:7px;cursor:pointer}
+  .seg button.on{background:var(--card2);color:var(--text)}
+
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  .fx{position:relative;display:flex;align-items:center;gap:7px;padding:7px;border-radius:12px;background:var(--card);
+    border:1.5px solid transparent;cursor:pointer;user-select:none;transition:transform .1s,border-color .15s,background .15s}
   .fx:active{transform:scale(.96)}
-  .fx .ic{width:42px;height:42px;margin:0 auto 8px;border-radius:13px;display:grid;place-items:center;font-size:21px;
-    background:var(--card2)}
-  .fx b{display:block;font-size:13.5px;font-weight:600}
-  .fx small{display:block;color:var(--muted);font-size:11px;margin-top:2px}
-  .fx.on{border-color:var(--a1);background:linear-gradient(180deg,rgba(139,92,246,.18),rgba(139,92,246,.06))}
+  .fx .ic{width:28px;height:28px;flex:none;border-radius:8px;display:grid;place-items:center;font-size:15px;background:var(--card2)}
+  .fx b{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .fx.on{border-color:var(--a1);background:rgba(139,92,246,.14)}
   .fx.on .ic{background:var(--grad)}
-  .badge{position:absolute;top:8px;right:8px;width:20px;height:20px;border-radius:50%;background:var(--grad);
-    font-size:11px;font-weight:700;display:none;place-items:center}
+  .badge{position:absolute;top:-5px;right:-5px;width:17px;height:17px;border-radius:50%;background:var(--grad);
+    font-size:10px;font-weight:700;display:none;place-items:center;border:2px solid var(--bg)}
   .fx.on .badge{display:grid}
+  .wide{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+  .wide small{color:var(--muted);font-size:11px;margin-left:auto;padding-right:2px}
 
-  .seg{display:flex;background:var(--card);border-radius:14px;padding:4px;margin-top:10px}
-  .seg button{flex:1;border:0;background:none;color:var(--muted);font:600 13px inherit;padding:9px 0;border-radius:10px;cursor:pointer}
-  .seg button.on{background:var(--card2);color:var(--text);box-shadow:0 2px 8px rgba(0,0,0,.25)}
+  .tools{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  .tool{display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 4px;border-radius:12px;background:var(--card);
+    cursor:pointer;user-select:none;font-size:11.5px;color:var(--text);text-align:center}
+  .tool:active{background:var(--card2);transform:scale(.96)}
+  .tool span{font-size:17px;line-height:1}
 
-  .wide{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-  .wide .fx{display:flex;align-items:center;gap:10px;text-align:left;padding:12px}
-  .wide .fx .ic{margin:0}
-  .hint{color:var(--muted);font-size:12px;margin:8px 4px 0}
-
-  .list{background:var(--card);border-radius:18px;overflow:hidden}
-  .row{display:flex;align-items:center;gap:12px;padding:13px 14px;cursor:pointer;border-bottom:1px solid var(--line)}
-  .row:last-child{border-bottom:0}
-  .row:active{background:var(--card2)}
-  .row .ic{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;background:var(--card2);font-size:16px}
-  .row b{flex:1;font-weight:500}
-  .row i{color:var(--muted);font-style:normal}
-
-  .apply{position:fixed;left:16px;right:16px;bottom:18px;border:0;border-radius:16px;padding:16px;
-    font:700 16px inherit;color:#fff;background:var(--grad);box-shadow:0 10px 30px rgba(139,92,246,.45);display:none}
-  .empty{color:var(--muted);text-align:center;padding:30px 10px}
+  .apply{position:fixed;left:12px;right:12px;bottom:12px;border:0;border-radius:14px;padding:13px;
+    font:700 15px inherit;color:#fff;background:var(--grad);box-shadow:0 8px 24px rgba(139,92,246,.4);display:none}
   .off{opacity:.4;pointer-events:none}
 </style>
 </head>
 <body>
-  <div class="head">
-    <div class="logo">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="#fff"><rect x="2" y="9" width="3" height="6" rx="1.5"/><rect x="7" y="5" width="3" height="14" rx="1.5"/><rect x="12" y="2" width="3" height="20" rx="1.5"/><rect x="17" y="7" width="3" height="10" rx="1.5"/></svg>
-    </div>
-    <div><h1>Music Editor</h1><p>Студия</p></div>
-  </div>
-
   <div class="track" id="track">
-    <div class="cover"><svg width="26" height="26" viewBox="0 0 24 24" fill="#fff"><path d="M9 18V5l12-2v13" stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>
+    <div class="cover"><svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><rect x="2" y="9" width="3" height="6" rx="1.5"/><rect x="7" y="5" width="3" height="14" rx="1.5"/><rect x="12" y="2" width="3" height="20" rx="1.5"/><rect x="17" y="7" width="3" height="10" rx="1.5"/></svg></div>
     <div class="meta"><b id="tt">Пришли песню боту</b><span id="ta">и открой студию снова</span></div>
     <div class="chip" id="td" hidden></div>
   </div>
 
-  <h2>Эффекты</h2>
-  <div class="grid" id="fx"></div>
-  <div class="seg" id="seg">
-    <button data-v="слабая">Слабо</button><button data-v="средняя">Средне</button><button data-v="сильная">Сильно</button>
+  <div class="bar"><h2>Эффекты</h2>
+    <div class="seg" id="seg"><button data-v="слабая">Слабо</button><button data-v="средняя">Средне</button><button data-v="сильная">Сильно</button></div>
   </div>
+  <div class="grid" id="fx"></div>
 
-  <h2>Вокал</h2>
+  <div class="bar"><h2>Вокал</h2><h2 id="vhint" style="text-transform:none;letter-spacing:0">нейросеть · 1–4 мин</h2></div>
   <div class="wide" id="vocal"></div>
-  <div class="hint" id="vhint">Нейросеть · 1–4 минуты</div>
 
-  <h2>Ещё</h2>
-  <div class="list" id="more"></div>
+  <div class="bar"><h2>Ещё</h2></div>
+  <div class="tools" id="more"></div>
 
   <button class="apply" id="apply">Применить</button>
 
@@ -102,25 +81,25 @@ const P = new URLSearchParams(location.search);
 const NEURAL = P.get("n") === "1", WHISPER = P.get("w") === "1", HAS = !!P.get("d");
 
 const FX = [
-  ["slowed","🐌","Slowed","медленно + эхо"], ["speed","⚡","Speed up","nightcore"], ["d8","🎧","8D","кружит вокруг"],
-  ["bass","🔊","Bass Boost","мощные низы"], ["reverb","🌊","Reverb","объём зала"], ["norm","📈","Громче","ровная громкость"],
-  ["eq_bass","🎛","EQ басы","тёплый звук"], ["eq_voice","🎤","EQ голос","вокал ярче"], ["eq_treble","✨","EQ высокие","чёткость"],
+  ["slowed","🐌","Slowed"], ["speed","⚡","Speed up"], ["d8","🎧","8D"],
+  ["bass","🔊","Bass"], ["reverb","🌊","Reverb"], ["norm","📈","Громче"],
+  ["eq_bass","🎛","EQ басы"], ["eq_voice","🎤","EQ голос"], ["eq_treble","✨","EQ верх"],
 ];
-const VOC = [["minus","🎹","Минус","без голоса"], ["vocals","🎙","Акапелла","только голос"]];
+const VOC = [["minus","🎹","Минус","без голоса"], ["vocals","🎙","Акапелла","голос"]];
 const MORE = [
-  ["lyrics","📜","Текст песни",""], ...(WHISPER?[["asr","🗣","Текст по голосу","нейросеть"]]:[]),
-  ["voice","🎙","В голосовое",""], ["note","⭕","Кружок","до 60 сек"],
-  ["undo","↶","Отменить шаг",""], ["reset","↺","Сброс к оригиналу",""],
+  ["lyrics","📜","Текст"], ...(WHISPER?[["asr","🗣","По голосу"]]:[]),
+  ["voice","🎙","Голосовое"], ["note","⭕","Кружок"],
+  ["undo","↶","Отменить"], ["reset","↺","Сброс"],
 ];
 
 let chain = [], vocal = null, inten = P.get("i") || "средняя";
 const $ = id => document.getElementById(id);
 const haptic = t => { try { tg && tg.HapticFeedback.selectionChanged(); } catch(e){} };
 
-function card(k, ic, name, sub, cls=""){
+function card(k, ic, name, sub="", cls=""){
   const d = document.createElement("div");
   d.className = "fx " + cls; d.dataset.k = k;
-  d.innerHTML = `<span class="badge"></span><div class="ic">${ic}</div><div><b>${name}</b><small>${sub}</small></div>`;
+  d.innerHTML = `<span class="badge"></span><div class="ic">${ic}</div><b>${name}</b>` + (sub ? `<small>${sub}</small>` : "");
   return d;
 }
 
@@ -130,15 +109,15 @@ FX.forEach(f => {
   $("fx").appendChild(d);
 });
 VOC.forEach(v => {
-  const d = card(...v, (!NEURAL && v[0]==="vocals") ? "off" : "");
+  const d = card(v[0], v[1], v[2], v[3], (!NEURAL && v[0]==="vocals") ? "off" : "");
   d.onclick = () => { vocal = vocal === v[0] ? null : v[0]; haptic(); render(); };
   $("vocal").appendChild(d);
 });
-if (!NEURAL) $("vhint").textContent = "Чистый минус — после установки нейросети на сервере";
-MORE.forEach(([k, ic, name, note]) => {
+if (!NEURAL) $("vhint").textContent = "простой метод";
+MORE.forEach(([k, ic, name]) => {
   const r = document.createElement("div");
-  r.className = "row";
-  r.innerHTML = `<div class="ic">${ic}</div><b>${name}</b><i>${note}</i>`;
+  r.className = "tool";
+  r.innerHTML = `<span>${ic}</span>${name}`;
   r.onclick = () => send({act:k});
   $("more").appendChild(r);
 });
