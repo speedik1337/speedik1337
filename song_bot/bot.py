@@ -1070,6 +1070,20 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
     start_session(chat, uid, orig, fname, title, artist)
 
 
+def extract_cover(uid, path):
+    """Достаём встроенную обложку из песни (mp3/m4a) → квадрат 600×600, или None."""
+    out = os.path.join(WORK, f"{uid}_cover{int(time.time() * 1000)}.jpg")
+    try:
+        run(["-i", path, "-map", "0:v:0", "-frames:v", "1", "-vf",
+             "scale=600:600:force_original_aspect_ratio=increase,crop=600:600", "-q:v", "3", out])
+        if os.path.exists(out) and os.path.getsize(out) > 1000:
+            return out
+    except Exception:
+        pass
+    _rm(out)
+    return None
+
+
 def start_session(chat, uid, orig, fname, title="", artist="", cover=None):
     """Новый трек в редакторе (из присланного файла или из поиска)."""
     keep = (orig, cover) if cover else (orig,)
@@ -1077,6 +1091,7 @@ def start_session(chat, uid, orig, fname, title="", artist="", cover=None):
     count(uid, "tracks")
     base = os.path.join(WORK, f"{uid}_orig{os.path.splitext(orig)[1] or '.mp3'}")
     shutil.move(orig, base)
+    cover = cover or extract_cover(uid, base)      # обложка из самой песни
     g_artist, g_title, _ = guess_from_fname(fname)
     title = title or read_tag(base, "title") or g_title
     artist = artist or read_tag(base, "artist") or g_artist
@@ -1089,12 +1104,21 @@ def start_session(chat, uid, orig, fname, title="", artist="", cover=None):
     sessions[uid] = {
         "orig": base, "base": base, "fname": fname,
         "title": title, "artist": artist,
-        "cover": cover, "await": None, "intensity": "средняя", "xf": "средний",
+        "cover": cover, "orig_cover": cover, "await": None, "intensity": "средняя", "xf": "средний",
         "applied": [], "dur": probe_dur(base), "menu_msg": None, "hist": [],
     }
     s = sessions[uid]
     send_studio_button(chat, uid)
-    msg = bot.send_message(chat, caption(uid), parse_mode="HTML", reply_markup=menu(uid))
+    msg = None
+    if cover:                                       # карточка с обложкой
+        try:
+            with open(cover, "rb") as f:
+                msg = bot.send_photo(chat, f, caption=caption(uid), parse_mode="HTML",
+                                     reply_markup=menu(uid))
+        except Exception as e:
+            log(f"Карточка с обложкой не отправилась: {e}")
+    if msg is None:
+        msg = bot.send_message(chat, caption(uid), parse_mode="HTML", reply_markup=menu(uid))
     s["menu_msg"] = (chat, msg.message_id)
 
 
@@ -1683,12 +1707,12 @@ def do_undo(chat, uid):
 
 def do_reset(chat, uid):
     s = sessions[uid]
-    if s["base"] == s["orig"] and not s.get("cover") and not s.get("applied"):
+    if s["base"] == s["orig"] and s.get("cover") == s.get("orig_cover") and not s.get("applied"):
         bot.send_message(chat, "Это и так оригинал 🙂")
         return
     snap = snapshot(s)
     _swap_base(s, s["orig"])
-    s.update(cover=None, applied=[], **{"await": None})
+    s.update(cover=s.get("orig_cover"), applied=[], **{"await": None})
     remember(uid, snap)
     send_result(chat, uid, "↺ Вернул оригинал  ·  <i>«Отменить» вернёт правки</i>")
 
