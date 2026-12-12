@@ -24,6 +24,7 @@ import shutil
 import threading
 import subprocess
 import configparser
+from contextlib import contextmanager
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -101,10 +102,21 @@ def find_python_with(module, *cfg_keys):
     return None
 
 
+def _ids(v):
+    return {int(x) for x in re.findall(r"\d+", v or "")}
+
+
+ADMINS = _ids(cfg.get("admin", "ids", fallback=""))
+LIMIT_TRACKS = cfg.getint("limits", "tracks_per_day", fallback=30)
+LIMIT_HEAVY = cfg.getint("limits", "neural_per_day", fallback=10)
+PARALLEL = max(1, cfg.getint("limits", "parallel", fallback=2))
+WEBAPP_URL = cfg.get("webapp", "url", fallback="").strip()
+STATS_PATH = os.path.join(HERE, "stats.json")
+
 DEMUCS = find_python_with("demucs", ("vocals", "python"))
 WHISPER = find_python_with("faster_whisper", ("lyrics", "python"), ("vocals", "python"))
 
-bot = telebot.TeleBot(TOKEN, parse_mode=None, num_threads=4)
+bot = telebot.TeleBot(TOKEN, parse_mode=None, num_threads=16)
 sessions = {}
 esc = html.escape
 
@@ -128,6 +140,138 @@ locks = {}
 
 def ulock(uid):
     return locks.setdefault(uid, threading.Lock())
+
+
+# ======================= очередь (защита от перегрузки) =======================
+class Gate:
+    """Очередь «по порядку»: одновременно работают не больше slots задач."""
+    def __init__(self, slots, name):
+        self.slots, self.name = slots, name
+        self.active, self.q = 0, []
+        self.cv = threading.Condition()
+
+    def free(self):
+        with self.cv:
+            return self.active < self.slots and not self.q
+
+    def waiting(self):
+        with self.cv:
+            return len(self.q)
+
+    def try_acquire(self):
+        with self.cv:
+            if self.active < self.slots and not self.q:
+                self.active += 1
+                return True
+            return False
+
+    def acquire(self, on_wait=None):
+        tok, last = object(), None
+        with self.cv:
+            self.q.append(tok)
+        try:
+            while True:
+                with self.cv:
+                    if self.q[0] is tok and self.active < self.slots:
+                        self.q.pop(0)
+                        self.active += 1
+                        self.cv.notify_all()
+                        return
+                    pos = self.q.index(tok) + 1
+                    if pos == last:
+                        self.cv.wait(3)
+                        continue
+                last = pos
+                if on_wait:
+                    try:
+                        on_wait(pos)
+                    except Exception:
+                        pass
+        except BaseException:
+            with self.cv:
+                if tok in self.q:
+                    self.q.remove(tok)
+                self.cv.notify_all()
+            raise
+
+    def release(self):
+        with self.cv:
+            self.active -= 1
+            self.cv.notify_all()
+
+
+HEAVY = Gate(1, "нейросеть")        # Demucs / Whisper — по одной (2 ядра)
+LIGHT = Gate(PARALLEL, "эффекты")    # обычные эффекты ffmpeg
+
+
+@contextmanager
+def queue_wait(chat, gate, skip=False):
+    """Ждём своей очереди; если ждать — показываем «ты N-й в очереди»."""
+    if skip:
+        yield
+        return
+    msg = [None]
+
+    def on_wait(pos):
+        text = (f"⏳ <b>Очередь</b> · ты {pos}-й\n"
+                f"<i>Бот сейчас занят, начну автоматически</i>")
+        if msg[0] is None:
+            msg[0] = bot.send_message(chat, text, parse_mode="HTML")
+        else:
+            bot.edit_message_text(text, chat, msg[0].message_id, parse_mode="HTML")
+
+    gate.acquire(on_wait)
+    if msg[0] is not None:
+        try:
+            bot.delete_message(chat, msg[0].message_id)
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        gate.release()
+
+
+# ======================= отмена шага =======================
+HIST_MAX = 10
+
+
+def snapshot(s):
+    return {"base": s["base"], "applied": list(s.get("applied") or []),
+            "title": s.get("title"), "artist": s.get("artist"), "cover": s.get("cover")}
+
+
+def _referenced(s):
+    st = s.get("stems") or {}
+    return {s.get("orig"), s.get("base"), st.get("src")} | {h["base"] for h in s.get("hist", [])}
+
+
+def remember(uid, snap):
+    """Запоминаем состояние ДО успешного изменения — для «Отменить»."""
+    s = sessions[uid]
+    h = s.setdefault("hist", [])
+    h.append(snap)
+    while len(h) > HIST_MAX:
+        old = h.pop(0)
+        if old["base"] not in _referenced(s):
+            _rm(old["base"])
+
+
+def restore(s, snap):
+    s.update(base=snap["base"], applied=list(snap["applied"]), title=snap["title"],
+             artist=snap["artist"], cover=snap["cover"])
+
+
+def undo(uid):
+    s = sessions[uid]
+    h = s.get("hist") or []
+    if not h:
+        return False
+    cur = s["base"]
+    restore(s, h.pop())
+    if cur not in _referenced(s):
+        _rm(cur)
+    return True
 
 
 # ======================= ffmpeg =======================
@@ -182,11 +326,9 @@ def _rm(path):
 
 
 def _swap_base(s, out):
-    old = s.get("base")
+    """Новый текущий трек. Старый файл не удаляем — он нужен для «Отменить»
+    (лишние чистятся в remember/undo и при новой песне)."""
     s["base"] = out
-    st = s.get("stems") or {}
-    if old and old != out and old != s.get("orig") and old != st.get("src"):
-        _rm(old)
 
 
 def apply_filter(uid, af):
@@ -340,11 +482,18 @@ def prefetch_stems(uid):
     if st and st["src"] == src:
         return
 
+    if not HEAVY.try_acquire():      # нейросеть занята другими — не мешаем очереди
+        return
+    s["prefetching"] = True
+
     def job():
         try:
             separate(uid, src)
         except Exception as e:
             log(f"Предзагрузка Demucs не удалась: {e}")
+        finally:
+            s["prefetching"] = False
+            HEAVY.release()
     threading.Thread(target=job, daemon=True).start()
 
 
@@ -360,10 +509,7 @@ def demucs_apply(uid, stem):
     st = separate(uid, src)
     out = tmpname(uid)
     run(["-i", st[stem], *MP3, out])
-    old = s["base"]
     s["base"] = out
-    if old not in (st["src"], s.get("orig"), out):
-        _rm(old)
     st["out_" + stem] = out
 
 
@@ -571,8 +717,8 @@ def menu(uid=None, page="main"):
         [("🎚  Эффекты", "n:fx"), ("🎤  Вокал", "n:vocal")],
         [("✂️  Обрезать", "do:trim"), ("📜  Текст", "do:lyrics")],
         [("🔗  Склейка", "n:merge"), ("🏷  Теги", "n:tags")],
-        [("📤  Экспорт", "n:export"), ("↺  Сброс", "do:reset")],
-        [("✓  Готово", "do:done", "success")],
+        [("📤  Экспорт", "n:export"), ("↶  Отменить", "do:undo")],
+        [("↺  Сброс", "do:reset"), ("✓  Готово", "do:done", "success")],
     ])
 
 
@@ -589,6 +735,229 @@ def prompt(chat, uid, text, mode):
     sessions[uid]["await"] = mode
     bot.send_message(chat, text, parse_mode="HTML",
                      reply_markup=kb([[("Отмена", "do:cancel", "danger")]]))
+
+
+# ======================= статистика / лимиты =======================
+_stats_lock = threading.Lock()
+
+
+def _load_stats():
+    try:
+        with open(STATS_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    d.setdefault("users", {}); d.setdefault("days", {}); d.setdefault("fx", {})
+    d.setdefault("totals", {"tracks": 0, "actions": 0})
+    return d
+
+
+STATS = _load_stats()
+
+
+def _save_stats():
+    tmp = STATS_PATH + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(STATS, f, ensure_ascii=False)
+        os.replace(tmp, STATS_PATH)
+    except Exception as e:
+        log(f"Не смог сохранить статистику: {e}")
+
+
+def today():
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _day():
+    d = STATS["days"].setdefault(today(), {"tracks": 0, "actions": 0, "users": [], "new": 0})
+    return d
+
+
+def touch(user):
+    """Запоминаем пользователя (для статистики и рассылки)."""
+    if not user:
+        return
+    with _stats_lock:
+        k = str(user.id)
+        u = STATS["users"].get(k)
+        name = " ".join(x for x in (user.first_name, user.last_name) if x)
+        if u is None:
+            u = STATS["users"][k] = {"first": today(), "tracks": 0, "actions": 0}
+            _day()["new"] += 1
+        u.update(name=name, username=user.username or "", last=today())
+        d = _day()
+        if user.id not in d["users"]:
+            d["users"].append(user.id)
+        _save_stats()
+
+
+def count(uid, kind, fx=None):
+    """kind: tracks / actions / heavy"""
+    with _stats_lock:
+        u = STATS["users"].setdefault(str(uid), {"first": today(), "tracks": 0, "actions": 0})
+        if u.get("day") != today():
+            u["day"], u["d_tracks"], u["d_heavy"] = today(), 0, 0
+        d = _day()
+        if kind == "tracks":
+            u["tracks"] = u.get("tracks", 0) + 1; u["d_tracks"] += 1
+            d["tracks"] += 1; STATS["totals"]["tracks"] += 1
+        elif kind == "heavy":
+            u["d_heavy"] += 1
+        else:
+            u["actions"] = u.get("actions", 0) + 1
+            d["actions"] += 1; STATS["totals"]["actions"] += 1
+            if fx:
+                STATS["fx"][fx] = STATS["fx"].get(fx, 0) + 1
+        _save_stats()
+
+
+def limit_ok(uid, kind, chat):
+    """Проверка дневного лимита (админов не ограничиваем)."""
+    if uid in ADMINS:
+        return True
+    lim = LIMIT_TRACKS if kind == "tracks" else LIMIT_HEAVY
+    if lim <= 0:
+        return True
+    u = STATS["users"].get(str(uid)) or {}
+    used = u.get("d_tracks" if kind == "tracks" else "d_heavy", 0) if u.get("day") == today() else 0
+    if used >= lim:
+        what = "песен" if kind == "tracks" else "обработок нейросетью"
+        bot.send_message(chat, f"🌙 На сегодня лимит: {lim} {what} в день.\nПриходи завтра 🙂")
+        return False
+    if kind == "heavy":
+        count(uid, "heavy")
+    return True
+
+
+# ======================= админ-панель =======================
+admin_state = {}     # uid админа -> {"await": "broadcast"} / {"msg": (chat, id)}
+
+
+def is_admin(uid):
+    return uid in ADMINS
+
+
+def admin_text():
+    d = STATS["days"].get(today(), {})
+    users = STATS["users"]
+    top = sorted(STATS["fx"].items(), key=lambda x: -x[1])[:5]
+    top_s = " · ".join(f"{k} {v}" for k, v in top) or "—"
+    week = sum(len(STATS["days"].get(k, {}).get("users", []))
+               for k in sorted(STATS["days"])[-7:])
+    lim = (f"{LIMIT_TRACKS or '∞'} песен · {LIMIT_HEAVY or '∞'} нейросеть в день")
+    return (
+        "📊 <b>Статистика бота</b>\n\n"
+        f"👥 Пользователей: <b>{len(users)}</b>\n"
+        f"      сегодня: {len(d.get('users', []))} · новых: {d.get('new', 0)}\n"
+        f"🎵 Песен: <b>{STATS['totals']['tracks']}</b> · сегодня {d.get('tracks', 0)}\n"
+        f"⚙️ Обработок: <b>{STATS['totals']['actions']}</b> · сегодня {d.get('actions', 0)}\n"
+        f"📅 Активность за 7 дней: {week} посещений\n\n"
+        f"🔥 Популярное: {esc(top_s)}\n\n"
+        f"⏳ Нейросеть: {'занята' if not HEAVY.free() else 'свободна'}"
+        f" · в очереди {HEAVY.waiting() + LIGHT.waiting()}\n"
+        f"📏 Лимиты: {lim}\n"
+        f"<i>обновлено {datetime.now():%H:%M:%S}</i>"
+    )
+
+
+def admin_kb():
+    return kb([[("🔄  Обновить", "a:refresh"), ("👥  Последние", "a:users")],
+               [("📢  Рассылка всем", "a:bc", "primary")]])
+
+
+@bot.message_handler(commands=["myid"])
+def cmd_myid(message):
+    touch(message.from_user)
+    bot.reply_to(message, f"Твой ID: <code>{message.from_user.id}</code>\n"
+                          "<i>Впиши его в config.ini → [admin] ids, чтобы открыть /admin</i>",
+                 parse_mode="HTML")
+
+
+@bot.message_handler(commands=["admin", "stats"])
+def cmd_admin(message):
+    uid = message.from_user.id
+    if not is_admin(uid):
+        return
+    bot.send_message(message.chat.id, admin_text(), parse_mode="HTML", reply_markup=admin_kb())
+
+
+def admin_cb(c, arg):
+    uid, chat = c.from_user.id, c.message.chat.id
+    if arg == "refresh":
+        bot.answer_callback_query(c.id, "Обновлено")
+        try:
+            bot.edit_message_text(admin_text(), chat, c.message.message_id,
+                                  parse_mode="HTML", reply_markup=admin_kb())
+        except Exception:
+            pass
+    elif arg == "users":
+        bot.answer_callback_query(c.id)
+        last = sorted(STATS["users"].items(), key=lambda x: x[1].get("last", ""), reverse=True)[:20]
+        lines = []
+        for k, u in last:
+            nick = f"@{u['username']}" if u.get("username") else esc(u.get("name") or k)
+            lines.append(f"• {nick} — {u.get('tracks', 0)} песен, был {u.get('last', '?')}")
+        bot.send_message(chat, "👥 <b>Последние 20</b>\n\n" + ("\n".join(lines) or "пока никого"),
+                         parse_mode="HTML")
+    elif arg == "bc":
+        bot.answer_callback_query(c.id)
+        admin_state[uid] = {"await": "broadcast"}
+        bot.send_message(chat, "📢 Пришли сообщение для рассылки — текст, фото, видео, аудио.\n"
+                               "Его получат все пользователи бота (как есть).",
+                         reply_markup=kb([[("Отмена", "a:cancel", "danger")]]))
+    elif arg == "cancel":
+        bot.answer_callback_query(c.id, "Отменено")
+        admin_state.pop(uid, None)
+        try:
+            bot.delete_message(chat, c.message.message_id)
+        except Exception:
+            pass
+    elif arg == "send":
+        st = admin_state.pop(uid, None)
+        if not st or "msg" not in st:
+            bot.answer_callback_query(c.id, "Нечего отправлять")
+            return
+        bot.answer_callback_query(c.id, "Рассылка началась")
+        try:
+            bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        threading.Thread(target=broadcast, args=(chat, *st["msg"]), daemon=True).start()
+
+
+def broadcast(admin_chat, src_chat, src_id):
+    ids = [int(k) for k in STATS["users"]]
+    ok = fail = 0
+    status = bot.send_message(admin_chat, f"📢 Отправляю… 0 / {len(ids)}")
+    for i, u in enumerate(ids, 1):
+        try:
+            bot.copy_message(u, src_chat, src_id)
+            ok += 1
+        except Exception:
+            fail += 1
+        time.sleep(0.05)             # лимит Telegram ~30 сообщений/сек
+        if i % 25 == 0:
+            try:
+                bot.edit_message_text(f"📢 Отправляю… {i} / {len(ids)}", admin_chat, status.message_id)
+            except Exception:
+                pass
+    bot.edit_message_text(f"📢 <b>Рассылка готова</b>\n✅ доставлено: {ok}\n"
+                          f"🚫 не доставлено: {fail} <i>(заблокировали бота)</i>",
+                          admin_chat, status.message_id, parse_mode="HTML")
+
+
+ALL_TYPES = ["text", "photo", "video", "audio", "voice", "document", "animation", "sticker", "video_note"]
+
+
+@bot.message_handler(func=lambda m: (admin_state.get(m.from_user.id) or {}).get("await") == "broadcast",
+                     content_types=ALL_TYPES)
+def on_broadcast_msg(message):
+    uid = message.from_user.id
+    admin_state[uid] = {"msg": (message.chat.id, message.message_id)}
+    bot.reply_to(message, f"Отправить это сообщение всем ({len(STATS['users'])} чел.)?",
+                 reply_markup=kb([[("✅  Отправить", "a:send", "success"),
+                                   ("Отмена", "a:cancel", "danger")]]))
 
 
 # ======================= приём аудио =======================
@@ -609,18 +978,38 @@ def download_as_mp3(uid, file_id, fname):
     return out
 
 
+def cleanup_user(uid, keep=()):
+    """Удаляем рабочие файлы пользователя (старый трек, история отмены, разделения)."""
+    shutil.rmtree(os.path.join(WORK, f"{uid}_sep"), ignore_errors=True)
+    pref = f"{uid}_"
+    for f in os.listdir(WORK):
+        path = os.path.join(WORK, f)
+        if f.startswith(pref) and os.path.isfile(path) and path not in keep:
+            _rm(path)
+
+
 def handle_incoming_audio(message, file_id, fname, title="", artist=""):
     uid = message.from_user.id
     chat = message.chat.id
+    touch(message.from_user)
     pending = sessions.get(uid, {}).get("await")
     if uid in sessions and pending in ("merge2", "mash2"):
-        with Busy(chat, "⏳ Склеиваю…"):
-            try:
-                second = download_as_mp3(uid, file_id, fname)
-            except Exception as e:
-                bot.reply_to(message, f"Файл не принят (лимит ~20 МБ): {e}")
-                return
-            do_merge(message, second, "mash" if pending == "mash2" else "merge")
+        if sessions[uid].get("busy"):
+            bot.reply_to(message, "⏳ Подожди, ещё обрабатываю прошлое действие")
+            return
+        sessions[uid]["busy"] = True
+        try:
+            with queue_wait(chat, LIGHT), Busy(chat, "⏳ Склеиваю…"):
+                try:
+                    second = download_as_mp3(uid, file_id, fname)
+                except Exception as e:
+                    bot.reply_to(message, f"Файл не принят (лимит ~20 МБ): {e}")
+                    return
+                do_merge(message, second, "mash" if pending == "mash2" else "merge")
+        finally:
+            sessions[uid]["busy"] = False
+        return
+    if not limit_ok(uid, "tracks", chat):
         return
     try:
         orig = download_as_mp3(uid, file_id, fname)
@@ -629,8 +1018,12 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
         return
     drop_old_menu(uid)
     old = sessions.get(uid)
-    if old and old.get("stems"):
-        shutil.rmtree(os.path.join(WORK, f"{uid}_sep"), ignore_errors=True)
+    if old and old.get("busy"):
+        _rm(orig)
+        bot.reply_to(message, "⏳ Подожди, ещё обрабатываю прошлый трек")
+        return
+    cleanup_user(uid, keep=(orig,))
+    count(uid, "tracks")
     base = os.path.join(WORK, f"{uid}_orig.mp3")
     shutil.move(orig, base)
     g_artist, g_title, _ = guess_from_fname(fname)
@@ -646,9 +1039,10 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
         "orig": base, "base": base, "fname": fname,
         "title": title, "artist": artist,
         "cover": None, "await": None, "intensity": "средняя", "xf": "средний",
-        "applied": [], "dur": probe_dur(base), "menu_msg": None,
+        "applied": [], "dur": probe_dur(base), "menu_msg": None, "hist": [],
     }
     s = sessions[uid]
+    send_studio_button(chat, uid)
     msg = bot.send_message(chat, caption(uid), parse_mode="HTML", reply_markup=menu(uid))
     s["menu_msg"] = (chat, msg.message_id)
 
@@ -682,12 +1076,15 @@ def on_photo(message):
     if uid not in sessions:
         bot.reply_to(message, "Сначала пришли песню.")
         return
+    touch(message.from_user)
+    snap = snapshot(sessions[uid])
     info = bot.get_file(message.photo[-1].file_id)
     data = bot.download_file(info.file_path)
-    cov = os.path.join(WORK, f"{uid}_cover_raw.jpg")
+    stamp = int(time.time() * 1000)
+    cov = os.path.join(WORK, f"{uid}_cover_raw{stamp}.jpg")
     with open(cov, "wb") as f:
         f.write(data)
-    sq = os.path.join(WORK, f"{uid}_cover.jpg")
+    sq = os.path.join(WORK, f"{uid}_cover{stamp}.jpg")
     try:
         run(["-i", cov, "-vf",
              "scale=600:600:force_original_aspect_ratio=increase,crop=600:600", "-q:v", "3", sq])
@@ -695,6 +1092,7 @@ def on_photo(message):
     except Exception:
         sessions[uid]["cover"] = cov
     sessions[uid]["await"] = None
+    remember(uid, snap)
     send_result(message.chat.id, uid, "✓ Обложка")
 
 
@@ -716,19 +1114,20 @@ def on_text(message):
     uid = message.from_user.id
     chat = message.chat.id
     txt = (message.text or "").strip()
+    touch(message.from_user)
     if txt.startswith("/start") or txt.startswith("/help"):
         bot.send_message(chat, START_TEXT, parse_mode="HTML")
+        send_studio_button(chat, uid)
         return
     if txt.startswith("/"):
         return
     s = sessions.get(uid)
     mode = s.get("await") if s else None
-    if mode == "title":
-        s["title"] = txt; s["await"] = None
-        send_result(chat, uid, "✓ Название")
-    elif mode == "artist":
-        s["artist"] = txt; s["await"] = None
-        send_result(chat, uid, "✓ Исполнитель")
+    if mode in ("title", "artist"):
+        snap = snapshot(s)
+        s[mode] = txt[:120]; s["await"] = None
+        remember(uid, snap)
+        send_result(chat, uid, "✓ Название" if mode == "title" else "✓ Исполнитель")
     elif mode == "trim":
         do_trim(message, txt)
     else:
@@ -759,13 +1158,16 @@ def do_trim(message, txt):
         bot.reply_to(message, "Формат: начало конец. Пример:  0:15 1:20  (или 15 80)")
         return
     out = tmpname(uid)
+    snap = snapshot(s)
     try:
-        run(["-ss", str(start), "-to", str(end), "-i", s["base"],
-             "-map", "0:a", *MP3, out])
+        with queue_wait(message.chat.id, LIGHT):
+            run(["-ss", str(start), "-to", str(end), "-i", s["base"],
+                 "-map", "0:a", *MP3, out])
     except Exception as e:
         bot.reply_to(message, f"Не удалось обрезать: {e}")
         return
     _swap_base(s, out); s["await"] = None
+    remember(uid, snap); count(uid, "actions", "Обрезка")
     s["applied"].append(f"обрезка {fmt_dur(start)}–{fmt_dur(end)}")
     send_result(message.chat.id, uid)
 
@@ -968,6 +1370,7 @@ def do_merge(message, second_path, mode="merge"):
     uid = message.from_user.id
     s = sessions[uid]
     a, b = s["base"], second_path
+    snap = snapshot(s)
     info = []
     bfix = b
     ba, bb = detect_bpm(a), detect_bpm(b)
@@ -1004,6 +1407,7 @@ def do_merge(message, second_path, mode="merge"):
         return
     _swap_base(s, out)
     s["await"] = None
+    remember(uid, snap); count(uid, "actions", "Мэшап" if mode == "mash" else "Склейка")
     for f in (b, bfix):
         if f != s["orig"]:
             _rm(f)
@@ -1040,12 +1444,158 @@ def export_note(chat_id, uid):
         bot.send_message(chat_id, "Кружок обрезан до 60 сек (ограничение Telegram).")
 
 
+# ======================= запуск эффектов (кнопки и мини-приложение) =======================
+NEURAL = ("minus", "vocals")
+
+
+def apply_effects(chat, uid, names):
+    """Применяет цепочку эффектов как ОДИН шаг (одна отмена)."""
+    s = sessions[uid]
+    names = [n for n in names if n in FX_NAMES][:12]
+    if not DEMUCS and "vocals" in names:
+        bot.send_message(chat, "Акапелла работает через нейросеть Demucs — она не установлена.")
+        names = [n for n in names if n != "vocals"]
+    if not names:
+        return
+    neural = bool(DEMUCS) and any(n in NEURAL for n in names)
+    if neural and not limit_ok(uid, "heavy", chat):
+        return
+    snap = snapshot(s)
+    labels = []
+    gate = HEAVY if neural else LIGHT
+    text = "🎤 <b>Отделяю голос от музыки</b>" if neural else "⏳ Обрабатываю…"
+    try:
+        with queue_wait(chat, gate, skip=neural and s.get("prefetching")):
+            with Busy(chat, text, uid=uid if neural else None):
+                for n in names:
+                    lbl = do_effect(uid, n)
+                    if lbl and lbl != "NO_DEMUCS":
+                        labels.append(lbl)
+    except Exception:
+        restore(s, snap)            # цепочка сломалась — откатываем целиком
+        raise
+    if labels:
+        s["applied"] += labels
+        remember(uid, snap)
+        for l in labels:
+            count(uid, "actions", l)
+        send_result(chat, uid)
+
+
+def do_undo(chat, uid):
+    if undo(uid):
+        send_result(chat, uid, "↶ Отменил последний шаг")
+    else:
+        bot.send_message(chat, "Отменять нечего — это исходный трек.")
+
+
+def do_reset(chat, uid):
+    s = sessions[uid]
+    if s["base"] == s["orig"] and not s.get("cover") and not s.get("applied"):
+        bot.send_message(chat, "Это и так оригинал 🙂")
+        return
+    snap = snapshot(s)
+    _swap_base(s, s["orig"])
+    s.update(cover=None, applied=[], **{"await": None})
+    remember(uid, snap)
+    send_result(chat, uid, "↺ Вернул оригинал  ·  <i>«Отменить» вернёт правки</i>")
+
+
+def do_export(chat, uid, kind):
+    with queue_wait(chat, LIGHT), \
+            Busy(chat, "⏳ Готовлю…", "record_voice" if kind == "voice" else "record_video_note"):
+        (export_voice if kind == "voice" else export_note)(chat, uid)
+    count(uid, "actions", "Голосовое" if kind == "voice" else "Кружок")
+
+
+def do_asr(chat, uid):
+    if not limit_ok(uid, "heavy", chat):
+        return
+    with queue_wait(chat, HEAVY, skip=sessions[uid].get("prefetching")):
+        transcribe_track(chat, uid)
+    count(uid, "actions", "Текст по голосу")
+
+
+# ======================= мини-приложение «Студия» =======================
+def studio_url(uid):
+    s = sessions.get(uid) or {}
+    q = {"n": int(bool(DEMUCS)), "w": int(bool(WHISPER))}
+    if s:
+        q.update(t=(s.get("title") or "")[:60], a=(s.get("artist") or "")[:60],
+                 d=fmt_dur(s.get("dur")), i=s.get("intensity", "средняя"))
+    return WEBAPP_URL + ("&" if "?" in WEBAPP_URL else "?") + urllib.parse.urlencode(q)
+
+
+def send_studio_button(chat, uid):
+    """Кнопка «🎛 Студия» внизу экрана (открывает мини-приложение)."""
+    if not WEBAPP_URL.startswith("https://"):
+        return
+    m = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    m.add(types.KeyboardButton("🎛  Студия", web_app=types.WebAppInfo(studio_url(uid))))
+    text = "🎛 Студия обновлена — кнопка внизу" if uid in sessions else "🎛 Студия — кнопка внизу"
+    try:
+        bot.send_message(chat, text, reply_markup=m, disable_notification=True)
+    except Exception as e:
+        log(f"Не смог отправить кнопку студии: {e}")
+
+
+@bot.message_handler(content_types=["web_app_data"])
+def on_webapp(message):
+    uid, chat = message.from_user.id, message.chat.id
+    touch(message.from_user)
+    try:
+        data = json.loads(message.web_app_data.data)
+        assert isinstance(data, dict)
+    except Exception:
+        return
+    if uid not in sessions:
+        bot.send_message(chat, "Сначала пришли песню 🎵")
+        return
+    s = sessions[uid]
+    if s.get("busy"):
+        bot.send_message(chat, "⏳ Подожди, ещё обрабатываю прошлое действие")
+        return
+    if data.get("int") in INT:
+        s["intensity"] = data["int"]
+    act = data.get("act")
+    s["busy"] = True
+    try:
+        if act == "undo":
+            do_undo(chat, uid)
+        elif act == "reset":
+            do_reset(chat, uid)
+        elif act == "lyrics":
+            send_lyrics(chat, uid)
+        elif act == "asr" and WHISPER:
+            do_asr(chat, uid)
+        elif act in ("voice", "note"):
+            do_export(chat, uid, act)
+        else:
+            chain = []
+            if data.get("vocal") in NEURAL:
+                chain.append(data["vocal"])       # сначала отделяем голос — так чище
+            chain += [x for x in (data.get("fx") or []) if isinstance(x, str)]
+            apply_effects(chat, uid, chain)
+    except Exception as e:
+        log(f"Ошибка мини-приложения {data}: {e}")
+        bot.send_message(chat, "⚠️ Не получилось обработать. Попробуй ещё раз.")
+    finally:
+        s["busy"] = False
+
+
 # ======================= кнопки =======================
 @bot.callback_query_handler(func=lambda c: True)
 def on_cb(c):
     uid = c.from_user.id
     chat = c.message.chat.id
     act = c.data or ""
+    touch(c.from_user)
+    if act.startswith("a:"):
+        if is_admin(uid):
+            admin_cb(c, act[2:])
+        else:
+            bot.answer_callback_query(c.id)
+        return
 
     if act == "ly:ask" and uid not in sessions:
         bot.answer_callback_query(c.id)
@@ -1092,7 +1642,7 @@ def on_cb(c):
                                         "запусти install_lyrics.bat.", show_alert=True)
         return
 
-    heavy = kind in ("fx", "x") or act == "ly:asr"
+    heavy = kind in ("fx", "x") or act in ("ly:asr", "do:undo", "do:reset")
     if heavy and s.get("busy"):
         bot.answer_callback_query(c.id, "⏳ Подожди, ещё обрабатываю прошлое действие")
         return
@@ -1101,13 +1651,7 @@ def on_cb(c):
         s["busy"] = True
     try:
         if kind == "fx" and arg in FX_NAMES:
-            slow = arg in ("minus", "vocals") and DEMUCS
-            text = "🎤 <b>Отделяю голос от музыки</b>" if slow else "⏳ Обрабатываю…"
-            with Busy(chat, text, uid=uid if slow else None):
-                lbl = do_effect(uid, arg)
-            if lbl:
-                s["applied"].append(lbl)
-                send_result(chat, uid)
+            apply_effects(chat, uid, [arg])
         elif kind == "m":
             s["await"] = "merge2" if arg == "merge" else "mash2"
             tip = " Темп подгоню автоматически." if HAVE_LIBROSA else ""
@@ -1122,8 +1666,7 @@ def on_cb(c):
             else:
                 prompt(chat, uid, "Пришли <b>фото</b> — станет обложкой.", "cover")
         elif kind == "x":
-            with Busy(chat, "⏳ Готовлю…", "record_voice" if arg == "voice" else "record_video_note"):
-                (export_voice if arg == "voice" else export_note)(chat, uid)
+            do_export(chat, uid, arg)
         elif act == "do:trim":
             prompt(chat, uid, f"Пришли отрезок: <code>начало конец</code>\n"
                               f"Например: <code>0:15 1:20</code>  ·  длина трека {fmt_dur(probe_dur(s['base']))}",
@@ -1133,7 +1676,9 @@ def on_cb(c):
         elif act == "ly:ask":
             prompt(chat, uid, "Напиши: <code>Исполнитель - Название</code>", "lyrics_q")
         elif act == "ly:asr":
-            transcribe_track(chat, uid)
+            do_asr(chat, uid)
+        elif act == "do:undo":
+            do_undo(chat, uid)
         elif act == "do:cancel":
             s["await"] = None
             try:
@@ -1141,9 +1686,7 @@ def on_cb(c):
             except Exception:
                 pass
         elif act == "do:reset":
-            _swap_base(s, s["orig"])
-            s.update(cover=None, applied=[], **{"await": None})
-            send_result(chat, uid, "↺ Вернул оригинал")
+            do_reset(chat, uid)
         elif act == "do:done":
             mm = s.get("menu_msg")
             if mm and mm[1] == c.message.message_id and c.message.content_type == "audio":
@@ -1171,7 +1714,8 @@ def on_cb(c):
 def main():
     me = bot.get_me()
     try:
-        bot.set_my_commands([types.BotCommand("start", "Как пользоваться")])
+        bot.set_my_commands([types.BotCommand("start", "Как пользоваться"),
+                             types.BotCommand("myid", "Мой ID")])
     except Exception:
         pass
     print("=" * 56)
@@ -1181,6 +1725,10 @@ def main():
     print(f"  Минус/акапелла (Demucs):  {'ВКЛ (' + ' '.join(DEMUCS) + ')' if DEMUCS else 'выкл'}")
     print(f"  Текст по голосу (Whisper): {'ВКЛ (' + ' '.join(WHISPER) + ', ' + WHISPER_MODEL + ')' if WHISPER else 'выкл'}")
     print("  Текст из базы (LRCLIB):   ВКЛ")
+    print(f"  Мини-приложение «Студия»: {'ВКЛ' if WEBAPP_URL.startswith('https://') else 'выкл'}")
+    print(f"  Админы: {', '.join(map(str, ADMINS)) or 'не заданы (напиши боту /myid)'}")
+    print(f"  Лимиты в день: {LIMIT_TRACKS or '∞'} песен, {LIMIT_HEAVY or '∞'} нейросеть"
+          f" · одновременно {PARALLEL}")
     print("  Закрой окно, чтобы остановить.")
     print("=" * 56)
     log("Жду песню…")

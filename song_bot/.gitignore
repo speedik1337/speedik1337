@@ -2,3 +2,5 @@ work/
 config.ini
 __pycache__/
 *.pyc
+stats.json
+stats.json.tmp
