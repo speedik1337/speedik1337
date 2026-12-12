@@ -10,6 +10,7 @@ echo [1/4] Ставлю отдельный Python 3.12 (бот остаётся 
 choco install python312 -y
 echo.
 echo [2/4] Ставлю PyTorch...
+C:\Python312\python.exe -m pip install pyTelegramBotAPI
 C:\Python312\python.exe -m pip install --upgrade pip
 C:\Python312\python.exe -m pip install torch==2.5.1 torchaudio==2.5.1
 echo.
