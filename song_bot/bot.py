@@ -527,7 +527,8 @@ def render(uid):
         args += ["-i", s["cover"]]
         maps = ["-map", "0:a", "-map", "1:0", "-c:v", "mjpeg",
                 "-metadata:s:v", "title=Album cover", "-disposition:v", "attached_pic"]
-    args += maps + ["-c:a", "copy", "-id3v2_version", "3"]
+    audio = ["-c:a", "copy"] if s["base"].lower().endswith(".mp3") else MP3
+    args += maps + [*audio, "-id3v2_version", "3"]
     if s.get("title"):
         args += ["-metadata", f"title={s['title']}"]
     if s.get("artist"):
@@ -702,7 +703,8 @@ def menu(uid=None, page="main"):
         ])
     if page == "merge":
         return kb([
-            [("Склеить подряд", "m:merge", "primary"), ("Мэшап внахлёст", "m:mash", "primary")],
+            [("✨  Умная склейка", "m:merge", "primary")],
+            [("🎚  Мэшап — одновременно", "m:mash")],
             [(f"↔️  Переход: {s.get('xf', 'средний')}", "o:xf")],
             [BACK],
         ])
@@ -968,17 +970,20 @@ def on_broadcast_msg(message):
 AUDIO_EXT = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma")
 
 
-def download_as_mp3(uid, file_id, fname):
+def download_audio(uid, file_id, fname):
+    """Скачиваем файл как есть — без перекодирования (так бот отвечает сразу).
+    ffmpeg дальше сам читает mp3, m4a, ogg, wav и т.д."""
     info = bot.get_file(file_id)
     data = bot.download_file(info.file_path)
-    tmp = os.path.join(WORK, f"{uid}_dl{os.path.splitext(fname)[1] or '.bin'}")
-    with open(tmp, "wb") as f:
+    ext = (os.path.splitext(fname)[1] or os.path.splitext(info.file_path or "")[1] or ".mp3").lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
+        ext = ".bin"
+    out = tmpname(uid, ext)
+    with open(out, "wb") as f:
         f.write(data)
-    out = tmpname(uid)
-    try:
-        run(["-i", tmp, "-map", "0:a", *MP3, out])
-    finally:
-        _rm(tmp)
+    if probe_dur(out) <= 0:          # не аудио / битый файл
+        _rm(out)
+        raise RuntimeError("это не похоже на аудиофайл")
     return out
 
 
@@ -1005,7 +1010,7 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
         try:
             with queue_wait(chat, LIGHT), Busy(chat, "⏳ Склеиваю…"):
                 try:
-                    second = download_as_mp3(uid, file_id, fname)
+                    second = download_audio(uid, file_id, fname)
                 except Exception as e:
                     bot.reply_to(message, f"Файл не принят (лимит ~20 МБ): {e}")
                     return
@@ -1016,7 +1021,11 @@ def handle_incoming_audio(message, file_id, fname, title="", artist=""):
     if not limit_ok(uid, "tracks", chat):
         return
     try:
-        orig = download_as_mp3(uid, file_id, fname)
+        bot.send_chat_action(chat, "typing")
+    except Exception:
+        pass
+    try:
+        orig = download_audio(uid, file_id, fname)
     except Exception as e:
         bot.reply_to(message, f"Файл слишком большой или недоступен (лимит ботов ~20 МБ). {e}")
         return
@@ -1034,7 +1043,7 @@ def start_session(chat, uid, orig, fname, title="", artist="", cover=None):
     keep = (orig, cover) if cover else (orig,)
     cleanup_user(uid, keep=keep)
     count(uid, "tracks")
-    base = os.path.join(WORK, f"{uid}_orig.mp3")
+    base = os.path.join(WORK, f"{uid}_orig{os.path.splitext(orig)[1] or '.mp3'}")
     shutil.move(orig, base)
     g_artist, g_title, _ = guess_from_fname(fname)
     title = title or read_tag(base, "title") or g_title
@@ -1418,65 +1427,152 @@ def transcribe_track(chat, uid):
 
 
 # ======================= склейка / мэшап =======================
-def detect_bpm(path):
-    if not HAVE_LIBROSA:
-        return None
+def ff_stderr(args):
+    p = subprocess.run([FFMPEG, "-hide_banner", "-nostats", *args],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return p.stderr.decode("utf-8", "replace")
+
+
+def lufs(path):
+    """Громкость трека (LUFS) — чтобы на стыке не было скачка громкости."""
+    m = re.search(r'"input_i"\s*:\s*"(-?[\d.]+)"',
+                  ff_stderr(["-i", path, "-af", "loudnorm=print_format=json", "-f", "null", "-"]))
     try:
-        y, sr = librosa.load(path, mono=True, duration=90)
-        tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-        t = float(_np.ravel(tempo)[0])
-        return t if 40 < t < 220 else None
+        v = float(m.group(1))
+        return v if -70 < v < 5 else None
     except Exception:
         return None
+
+
+def beats(path, offset=0.0, duration=None):
+    """(bpm, [времена долей]) через librosa, или (None, [])."""
+    if not HAVE_LIBROSA:
+        return None, []
+    try:
+        y, sr = librosa.load(path, mono=True, offset=max(0.0, offset), duration=duration)
+        tempo, fr = librosa.beat.beat_track(y=y, sr=sr)
+        t = float(_np.ravel(tempo)[0])
+        times = [float(x) + max(0.0, offset) for x in librosa.frames_to_time(fr, sr=sr)]
+        return (t if 40 < t < 220 else None), times
+    except Exception as e:
+        log(f"librosa: {e}")
+        return None, []
+
+
+def detect_bpm(path):
+    return beats(path, 0, 90)[0]
+
+
+def prep_track(uid, src, gain_db=0.0, tempo=1.0, trim_start=True, trim_end=True):
+    """Подготовка к склейке: убрать тишину по краям, подогнать громкость и темп → wav."""
+    f = ["aformat=sample_rates=44100:channel_layouts=stereo"]
+    th = "start_periods=1:start_threshold=-50dB:start_silence=0.05"
+    if trim_start:
+        f.append(f"silenceremove={th}")
+    if trim_end:
+        f += ["areverse", f"silenceremove={th}", "areverse"]
+    if abs(tempo - 1) > 0.005:
+        f.append(f"atempo={tempo:.4f}")
+    if abs(gain_db) > 0.3:
+        f.append(f"volume={gain_db:.2f}dB")
+    out = tmpname(uid, ".wav")
+    run(["-i", src, "-map", "0:a", "-af", ",".join(f), out])
+    return out
+
+
+def smart_merge(uid, a_src, b_src, xf_target, mode="merge"):
+    """«Умная» склейка как у диджея. Возвращает (путь, список заметок)."""
+    notes, tmp = [], []
+    try:
+        # 1) громкость второй песни подгоняем под первую
+        la, lb = lufs(a_src), lufs(b_src)
+        gain = max(-12.0, min(12.0, la - lb)) if (la is not None and lb is not None) else 0.0
+        if abs(gain) > 0.3:
+            notes.append("громкость выровнена")
+        a = prep_track(uid, a_src, trim_start=False, trim_end=True)
+        b = prep_track(uid, b_src, gain, trim_start=True, trim_end=(mode != "merge"))
+        tmp += [a, b]
+        notes.append("тишина убрана")
+        # 2) темп второй под первую (если есть librosa)
+        ba, bb = detect_bpm(a), detect_bpm(b)
+        if ba and bb:
+            k, tempo = ba / bb, 1.0
+            for cand in (k, k * 2, k / 2):        # учитываем «двойной/половинный» темп
+                if 0.85 <= cand <= 1.18:
+                    tempo = cand
+                    break
+            if abs(tempo - 1) > 0.01:
+                b2 = prep_track(uid, b, tempo=tempo, trim_start=False, trim_end=False)
+                tmp.append(b2); b = b2
+                notes.append(f"темп {bb:.0f}→{ba:.0f} BPM")
+        da, db = probe_dur(a), probe_dur(b)
+        out = tmpname(uid)
+
+        if mode == "mash":
+            # одновременно: выравниваем первые доли
+            _, bta = beats(a, 0, 30)
+            _, btb = beats(b, 0, 30)
+            delay = 0
+            if bta and btb:
+                delay = max(0.0, bta[0] - btb[0])
+                notes.append("доли совмещены")
+            run(["-i", a, "-i", b, "-filter_complex",
+                 f"[1:a]adelay={int(delay*1000)}|{int(delay*1000)},volume=0.85[y];"
+                 "[0:a][y]amix=inputs=2:duration=longest:normalize=0,dynaudnorm=f=250:g=15",
+                 *MP3, out])
+            return out, notes
+
+        # 3) длина перехода — целое число тактов, если знаем темп
+        X = max(2.0, min(xf_target, da / 2, db / 2))
+        t0, b0 = da - X, 0.0
+        bpm_a, bta = beats(a, max(0.0, da - 45), 45)
+        if bpm_a and len(bta) > 4:
+            bar = 4 * 60.0 / bpm_a
+            X = max(bar, round(X / bar) * bar)
+            X = min(X, da / 2, db / 2)
+            t0 = min(bta, key=lambda x: abs(x - (da - X)))      # вход перехода — на долю
+            _, btb = beats(b, 0, 20)
+            if btb and btb[0] < 6:
+                b0 = btb[0]                                      # вторая песня — с первой доли
+            notes.append("переход в такт")
+        t0 = max(0.0, min(t0, da - 0.5))
+        # 4) переход: плавные кривые громкости, вторая песня входит без баса,
+        #    бас «переключается» в конце перехода — без каши и провала громкости
+        g = (f"[0:a]asplit=2[A1][A2];[1:a]asplit=2[B1][B2];"
+             f"[A1]atrim=0:{t0:.3f},asetpts=PTS-STARTPTS[a1];"
+             f"[A2]atrim={t0:.3f},asetpts=PTS-STARTPTS,apad=whole_dur={X:.3f},atrim=0:{X:.3f},"
+             f"afade=t=out:st=0:d={X:.3f}:curve=qsin[a2];"
+             f"[B1]atrim={b0:.3f}:{b0 + X:.3f},asetpts=PTS-STARTPTS,highpass=f=160,"
+             f"afade=t=in:st=0:d={X:.3f}:curve=qsin[b1];"
+             f"[B2]atrim={b0 + X:.3f},asetpts=PTS-STARTPTS[b2];"
+             f"[a2][b1]amix=inputs=2:normalize=0:duration=longest[m];"
+             f"[a1][m][b2]concat=n=3:v=0:a=1[out]")
+        run(["-i", a, "-i", b, "-filter_complex", g, "-map", "[out]", *MP3, out])
+        notes.insert(0, f"переход {X:.0f} с")
+        return out, notes
+    finally:
+        for f in tmp:
+            _rm(f)
 
 
 def do_merge(message, second_path, mode="merge"):
     uid = message.from_user.id
     s = sessions[uid]
-    a, b = s["base"], second_path
     snap = snapshot(s)
-    info = []
-    bfix = b
-    ba, bb = detect_bpm(a), detect_bpm(b)
-    if ba and bb:
-        factor = ba / bb
-        if 0.5 <= factor <= 2.0 and abs(factor - 1) > 0.02:
-            tmp = tmpname(uid)
-            try:
-                run(["-i", b, "-filter:a", f"atempo={factor:.4f}",
-                     *MP3, tmp])
-                bfix = tmp
-                info.append(f"темп {bb:.0f}→{ba:.0f}")
-            except Exception:
-                pass
-
-    out = tmpname(uid)
     try:
-        if mode == "mash":
-            run(["-i", a, "-i", bfix, "-filter_complex",
-                 "[0:a]volume=1[x];[1:a]volume=0.85[y];"
-                 "[x][y]amix=inputs=2:duration=longest:normalize=0,dynaudnorm",
-                 *MP3, out])
-            head = "мэшап"
-        else:
-            da, db = probe_dur(a), probe_dur(bfix)
-            xf = max(1.5, min(XF[s.get("xf", "средний")], da / 2, db / 2))
-            run(["-i", a, "-i", bfix, "-filter_complex",
-                 f"[0:a][1:a]acrossfade=d={xf:.1f}:c1=tri:c2=tri",
-                 *MP3, out])
-            head = f"склейка {xf:.0f}с"
+        out, notes = smart_merge(uid, s["base"], second_path, XF[s.get("xf", "средний")], mode)
     except Exception as e:
-        bot.send_message(message.chat.id, f"Не удалось: {e}")
+        log(f"Склейка не удалась: {e}")
+        bot.send_message(message.chat.id, "⚠️ Не получилось склеить. Попробуй другой трек.")
         s["await"] = None
+        _rm(second_path)
         return
     _swap_base(s, out)
     s["await"] = None
+    _rm(second_path)
     remember(uid, snap); count(uid, "actions", "Мэшап" if mode == "mash" else "Склейка")
-    for f in (b, bfix):
-        if f != s["orig"]:
-            _rm(f)
-    s["applied"].append(head + ("" if not info else f" ({info[0]})"))
-    send_result(message.chat.id, uid)
+    s["applied"].append("мэшап" if mode == "mash" else "склейка")
+    send_result(message.chat.id, uid, "<i>✨ " + esc(" · ".join(notes)) + "</i>")
 
 
 # ======================= экспорт =======================
@@ -1635,6 +1731,9 @@ def on_webapp(message):
             do_asr(chat, uid)
         elif act in ("voice", "note"):
             do_export(chat, uid, act)
+        elif act == "merge":
+            bot.send_message(chat, "🔗 <b>Склейка</b> — выбери вариант:", parse_mode="HTML",
+                             reply_markup=menu(uid, "merge"))
         else:
             chain = []
             if data.get("vocal") in NEURAL:
@@ -1730,10 +1829,16 @@ def on_cb(c):
             apply_effects(chat, uid, [arg])
         elif kind == "m":
             s["await"] = "merge2" if arg == "merge" else "mash2"
-            tip = " Темп подгоню автоматически." if HAVE_LIBROSA else ""
-            what = ("приклею его после текущего с плавным переходом" if arg == "merge"
-                    else "наложу на текущий — будут звучать одновременно")
-            prompt(chat, uid, f"Пришли <b>второй трек</b> — {what}.{tip}", s["await"])
+            if arg == "merge":
+                txt = ("🔗 Пришли <b>второй трек</b> — приклею его после текущего.\n\n"
+                       "<blockquote>✨ Выровняю громкость, уберу тишину и сделаю плавный "
+                       "диджейский переход: вторая песня входит мягко, бас переключается "
+                       "в конце перехода." + (" Подгоню темп и попаду в такт." if HAVE_LIBROSA else "")
+                       + "</blockquote>")
+            else:
+                txt = ("🎚 Пришли <b>второй трек</b> — наложу на текущий, будут звучать одновременно."
+                       + ("\n<i>Подгоню темп и совмещу доли.</i>" if HAVE_LIBROSA else ""))
+            prompt(chat, uid, txt, s["await"])
         elif kind == "t":
             if arg == "title":
                 prompt(chat, uid, "Пришли новое <b>название</b>:", "title")
