@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-Telegram-бот для редактирования песен (ffmpeg) + ИИ-советчик (Claude).
+Telegram-бот: редактор песен (ffmpeg).
 
-Эффекты (накладываются друг на друга), эквалайзер, минус (караоке),
-склейка и мэшап двух треков, экспорт в голосовое/кружок, ИИ по описанию настроения.
+Эффекты (накладываются друг на друга), эквалайзер, минус/акапелла (нейросеть Demucs),
+обрезка, теги и обложка, склейка и мэшап, экспорт в голосовое/кружок,
+текст песни (база LRCLIB + распознавание по голосу через Whisper — любой язык).
 
 Требования:
   pip install pyTelegramBotAPI         (обязательно)
-  pip install librosa                  (необязательно — умный подбор темпа при склейке)
-  pip install anthropic                (необязательно — ИИ-советчик; нужен ключ Claude API)
   ffmpeg + ffprobe в PATH              (обязательно)
+  pip install librosa                  (необязательно — подбор темпа при склейке)
+  Demucs   — install_vocals.bat        (необязательно — чистый минус/акапелла)
+  Whisper  — install_lyrics.bat        (необязательно — текст по голосу, узбекский и др.)
 """
 
 import os
@@ -17,9 +19,12 @@ import re
 import sys
 import json
 import time
+import html
 import shutil
 import subprocess
 import configparser
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
 try:
@@ -37,16 +42,11 @@ try:
 except Exception:
     HAVE_LIBROSA = False
 
-try:
-    from anthropic import Anthropic
-    HAVE_ANTHROPIC = True
-except Exception:
-    HAVE_ANTHROPIC = False
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, "work")
 os.makedirs(WORK, exist_ok=True)
 CONFIG_PATH = os.path.join(HERE, "config.ini")
+TRANSCRIBE = os.path.join(HERE, "transcribe.py")
 
 
 def die(msg):
@@ -76,24 +76,22 @@ if not FFMPEG or not FFPROBE:
     die("Не найден ffmpeg/ffprobe. Установи ffmpeg и добавь в PATH, "
         "или пропиши пути в config.ini [tools].")
 
-AI_KEY = cfg.get("ai", "api_key", fallback="").strip() or os.environ.get("ANTHROPIC_API_KEY", "")
-AI_MODEL = cfg.get("ai", "model", fallback="claude-opus-5-5").strip() or "claude-opus-5-5"
-if "ВСТАВЬ" in AI_KEY:
-    AI_KEY = ""
-HAVE_AI = HAVE_ANTHROPIC and bool(AI_KEY)
+WHISPER_MODEL = cfg.get("lyrics", "model", fallback="small").strip() or "small"
+WHISPER_LANG = cfg.get("lyrics", "language", fallback="").strip()
 
 
-def find_demucs():
-    """Ищем Python, в котором установлена нейросеть Demucs (обычно отдельный Python 3.12)."""
+def find_python_with(module, *cfg_keys):
+    """Ищем Python, в котором установлен модуль (обычно отдельный Python 3.12)."""
     cands = []
-    cfg_py = cfg.get("vocals", "python", fallback="").strip().strip('"')
-    if cfg_py:
-        cands.append([cfg_py])
+    for sec, key in cfg_keys:
+        v = cfg.get(sec, key, fallback="").strip().strip('"')
+        if v:
+            cands.append([v])
     cands += [["py", "-3.12"], [r"C:\Python312\python.exe"], [sys.executable]]
     for c in cands:
         try:
-            p = subprocess.run(c + ["-c", "import demucs"], stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, timeout=120)
+            p = subprocess.run(c + ["-c", f"import {module}"], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=180)
             if p.returncode == 0:
                 return c
         except Exception:
@@ -101,10 +99,12 @@ def find_demucs():
     return None
 
 
-DEMUCS = find_demucs()
+DEMUCS = find_python_with("demucs", ("vocals", "python"))
+WHISPER = find_python_with("faster_whisper", ("lyrics", "python"), ("vocals", "python"))
 
-bot = telebot.TeleBot(TOKEN, parse_mode=None)
+bot = telebot.TeleBot(TOKEN, parse_mode=None, num_threads=4)
 sessions = {}
+esc = html.escape
 
 
 def log(m):
@@ -121,7 +121,7 @@ XF = {"короткий": 3.0, "средний": 6.0, "длинный": 10.0}
 XF_ORDER = ["короткий", "средний", "длинный"]
 
 
-# ------- ffmpeg helpers -------
+# ======================= ffmpeg =======================
 def run(args):
     p = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", *args],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -164,14 +164,20 @@ def tmpname(uid, ext=".mp3"):
     return os.path.join(WORK, f"{uid}_{int(time.time()*1000)}{ext}")
 
 
+def _rm(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
 def _swap_base(s, out):
     old = s.get("base")
     s["base"] = out
-    if old and old != out and os.path.exists(old) and old != s.get("orig"):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
+    st = s.get("stems") or {}
+    if old and old != out and old != s.get("orig") and old != st.get("src"):
+        _rm(old)
 
 
 def apply_filter(uid, af):
@@ -195,11 +201,7 @@ def apply_first_working(uid, variants, extra_out=None):
         except Exception as e:
             last = e
             log(f"Фильтр не сработал, пробую другой: {af}\n   причина: {str(e).strip()[-300:]}")
-            if os.path.exists(out):
-                try:
-                    os.remove(out)
-                except OSError:
-                    pass
+            _rm(out)
     raise RuntimeError(f"ни один вариант фильтра не подошёл: {last}")
 
 
@@ -218,7 +220,11 @@ def cur_int(uid):
     return INT[sessions[uid].get("intensity", "средняя")]
 
 
-# ------- один эффект (используется и кнопками, и ИИ) -------
+# ======================= эффекты =======================
+FX_NAMES = ("slowed", "speed", "d8", "bass", "reverb", "norm",
+            "eq_bass", "eq_voice", "eq_treble", "minus", "vocals")
+
+
 def do_effect(uid, name):
     s = sessions[uid]
     p = cur_int(uid)
@@ -226,33 +232,28 @@ def do_effect(uid, name):
         sr = probe_sr(s["base"]); r = p["rev"]
         apply_first_working(uid, pitch_variants(sr, p["slow"], f"aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}"),
                             ["-ar", str(sr)])
-        return "🐌 Slowed"
+        return "Slowed"
     if name == "speed":
         sr = probe_sr(s["base"])
         apply_first_working(uid, pitch_variants(sr, p["fast"]), ["-ar", str(sr)])
-        return "⚡ Speed up"
+        return "Speed up"
     if name == "d8":
-        apply_filter(uid, f"apulsator=hz={p['pan']}"); return "🎧 8D"
+        apply_filter(uid, f"apulsator=hz={p['pan']}"); return "8D"
     if name == "bass":
-        apply_filter(uid, f"bass=g={p['bass']}"); return "🔊 Бас"
+        apply_filter(uid, f"bass=g={p['bass']}"); return "Бас"
     if name == "reverb":
-        r = p["rev"]; apply_filter(uid, f"aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}"); return "🌊 Reverb"
+        r = p["rev"]; apply_filter(uid, f"aecho={r[0]}:{r[1]}:{r[2]}:{r[3]}"); return "Reverb"
     if name == "norm":
-        apply_filter(uid, "loudnorm=I=-14:TP=-1.5:LRA=11"); return "📈 Громкость"
-    if name == "fade":
-        dur = probe_dur(s["base"])
-        if dur < 5:
-            return None
-        apply_filter(uid, f"afade=t=in:st=0:d=2,afade=t=out:st={dur-3:.2f}:d=3"); return "🎚 Fade"
+        apply_filter(uid, "loudnorm=I=-14:TP=-1.5:LRA=11"); return "Громкость"
     if name == "eq_bass":
-        apply_filter(uid, "equalizer=f=80:t=q:w=1:g=6,equalizer=f=250:t=q:w=1:g=3"); return "🎛 EQ Басы+"
+        apply_filter(uid, "equalizer=f=80:t=q:w=1:g=6,equalizer=f=250:t=q:w=1:g=3"); return "EQ · басы"
     if name == "eq_voice":
-        apply_filter(uid, "equalizer=f=2500:t=q:w=1.5:g=5,equalizer=f=150:t=q:w=1:g=-3"); return "🎛 EQ Голос+"
+        apply_filter(uid, "equalizer=f=2500:t=q:w=1.5:g=5,equalizer=f=150:t=q:w=1:g=-3"); return "EQ · голос"
     if name == "eq_treble":
-        apply_filter(uid, "treble=g=6,equalizer=f=8000:t=q:w=1:g=4"); return "🎛 EQ Высокие+"
+        apply_filter(uid, "treble=g=6,equalizer=f=8000:t=q:w=1:g=4"); return "EQ · высокие"
     if name in ("minus", "vocals") and DEMUCS:
         demucs_apply(uid, "no_vocals" if name == "minus" else "vocals")
-        return "🎤 Минус (нейросеть)" if name == "minus" else "🗣 Только вокал (нейросеть)"
+        return "Минус" if name == "minus" else "Акапелла"
     if name == "vocals":
         return "NO_DEMUCS"
     if name == "minus":
@@ -262,52 +263,58 @@ def do_effect(uid, name):
             "aformat=channel_layouts=stereo,stereotools=mlev=0.015625",
             "aformat=channel_layouts=stereo,extrastereo=m=-1",
         ])
-        return "🎤 Минус (простой метод — для чистого минуса установи Demucs)"
+        return "Минус (простой метод)"
     return None
 
 
-# ------- нейросеть Demucs: разделение на голос и музыку -------
-def demucs_apply(uid, stem):
-    """stem: 'no_vocals' (минус) или 'vocals' (акапелла). Результат кешируется."""
+# ======================= Demucs: голос / музыка =======================
+def separate(uid, src):
+    """Разделяет src на голос и музыку. Результат кешируется в сессии."""
     s = sessions[uid]
     st = s.get("stems")
-    # если уже делили этот трек (или текущий трек — результат того разделения), берём из кеша
-    if not (st and s["base"] in (st["src"], st.get("out_no_vocals"), st.get("out_vocals"))
-            and os.path.exists(st[stem])):
-        outdir = os.path.join(WORK, f"{uid}_sep")
-        shutil.rmtree(outdir, ignore_errors=True)
-        name = f"{uid}_sepin"
-        inp = os.path.join(WORK, name + ".wav")
-        run(["-i", s["base"], "-ac", "2", "-ar", "44100", inp])
-        log("Demucs: отделяю вокал…")
-        p = subprocess.run(DEMUCS + ["-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
-                                     "-o", outdir, inp],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if os.path.exists(inp):
-            os.remove(inp)
-        folder = os.path.join(outdir, "htdemucs", name)
-        if p.returncode != 0 or not os.path.exists(os.path.join(folder, "no_vocals.wav")):
-            err = p.stderr.decode("utf-8", "replace")[-600:]
-            raise RuntimeError("Demucs не смог обработать трек: " + err)
-        st = {"src": s["base"],
-              "no_vocals": os.path.join(folder, "no_vocals.wav"),
-              "vocals": os.path.join(folder, "vocals.wav")}
-        s["stems"] = st
+    if st and st["src"] == src and os.path.exists(st["vocals"]) and os.path.exists(st["no_vocals"]):
+        return st
+    outdir = os.path.join(WORK, f"{uid}_sep")
+    shutil.rmtree(outdir, ignore_errors=True)
+    name = f"{uid}_sepin"
+    inp = os.path.join(WORK, name + ".wav")
+    run(["-i", src, "-ac", "2", "-ar", "44100", inp])
+    log("Demucs: отделяю вокал…")
+    p = subprocess.run(DEMUCS + ["-m", "demucs", "--two-stems=vocals", "-n", "htdemucs",
+                                 "-o", outdir, inp],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _rm(inp)
+    folder = os.path.join(outdir, "htdemucs", name)
+    if p.returncode != 0 or not os.path.exists(os.path.join(folder, "no_vocals.wav")):
+        err = p.stderr.decode("utf-8", "replace")[-600:]
+        raise RuntimeError("Demucs не смог обработать трек: " + err)
+    st = {"src": src,
+          "no_vocals": os.path.join(folder, "no_vocals.wav"),
+          "vocals": os.path.join(folder, "vocals.wav")}
+    s["stems"] = st
+    return st
+
+
+def demucs_apply(uid, stem):
+    """stem: 'no_vocals' (минус) или 'vocals' (акапелла)."""
+    s = sessions[uid]
+    st = s.get("stems")
+    # если текущий трек — результат прошлого разделения, берём исходник оттуда
+    if st and s["base"] in (st.get("out_no_vocals"), st.get("out_vocals")):
+        src = st["src"]
+    else:
+        src = s["base"]
+    st = separate(uid, src)
     out = tmpname(uid)
     run(["-i", st[stem], "-c:a", "libmp3lame", "-b:a", "256k", out])
-    keep_src = st["src"]
     old = s["base"]
     s["base"] = out
-    # не удаляем исходник разделения, чтобы можно было взять вторую дорожку
-    if old not in (keep_src, s.get("orig"), out) and os.path.exists(old):
-        try:
-            os.remove(old)
-        except OSError:
-            pass
+    if old not in (st["src"], s.get("orig"), out):
+        _rm(old)
     st["out_" + stem] = out
 
 
-# ------- рендер и отправка -------
+# ======================= отправка результата =======================
 def render(uid):
     s = sessions[uid]
     out = os.path.join(WORK, f"{uid}_final.mp3")
@@ -340,59 +347,163 @@ def thumb_for(uid):
         return None
 
 
-def send_result(chat_id, uid, note=""):
+def fmt_dur(sec):
+    sec = int(sec or 0)
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def track_line(uid):
+    s = sessions[uid]
+    t = s.get("title") or "Без названия"
+    a = s.get("artist")
+    return f"🎧 <b>{esc(t)}</b>" + (f"  ·  {esc(a)}" if a else "")
+
+
+def caption(uid, note=""):
+    s = sessions[uid]
+    lines = [track_line(uid)]
+    applied = s.get("applied") or []
+    if applied:
+        lines.append("<i>" + esc(" → ".join(applied[-6:])) + "</i>")
+    if note:
+        lines.append("")
+        lines.append(note)
+    return "\n".join(lines)
+
+
+def drop_old_menu(uid):
+    """Убираем кнопки у прошлого сообщения, чтобы в чате было аккуратно."""
+    s = sessions.get(uid) or {}
+    mm = s.get("menu_msg")
+    if mm:
+        try:
+            bot.edit_message_reply_markup(mm[0], mm[1], reply_markup=None)
+        except Exception:
+            pass
+        s["menu_msg"] = None
+
+
+def send_result(chat_id, uid, note="", keyboard=True):
     try:
         out = render(uid)
     except Exception as e:
         bot.send_message(chat_id, f"Не удалось обработать: {e}")
         return
     s = sessions[uid]
+    drop_old_menu(uid)
     th = thumb_for(uid)
-    kw = dict(caption=note or "Готово", title=s.get("title") or None,
-              performer=s.get("artist") or None, reply_markup=menu(uid))
+    kw = dict(caption=caption(uid, note), parse_mode="HTML",
+              title=s.get("title") or None, performer=s.get("artist") or None,
+              reply_markup=menu(uid) if keyboard else None)
+    msg = None
     try:
         with open(out, "rb") as f:
             if th:
                 with open(th, "rb") as tf:
-                    bot.send_audio(chat_id, f, thumbnail=tf, **kw)
+                    msg = bot.send_audio(chat_id, f, thumbnail=tf, **kw)
             else:
-                bot.send_audio(chat_id, f, **kw)
+                msg = bot.send_audio(chat_id, f, **kw)
     except TypeError:
         with open(out, "rb") as f:
-            bot.send_audio(chat_id, f, **kw)
+            msg = bot.send_audio(chat_id, f, **kw)
+    if msg is not None and keyboard:
+        s["menu_msg"] = (chat_id, msg.message_id)
 
 
-# ------- меню -------
-def menu(uid=None):
+class Busy:
+    """Сообщение «обрабатываю…», которое само удаляется."""
+    def __init__(self, chat, text="⏳ Обрабатываю…", action="upload_audio"):
+        self.chat, self.text, self.action, self.msg = chat, text, action, None
+
+    def __enter__(self):
+        try:
+            self.msg = bot.send_message(self.chat, self.text)
+            bot.send_chat_action(self.chat, self.action)
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, *a):
+        if self.msg:
+            try:
+                bot.delete_message(self.chat, self.msg.message_id)
+            except Exception:
+                pass
+        return False
+
+
+# ======================= меню =======================
+def kb(rows):
+    m = types.InlineKeyboardMarkup()
+    for row in rows:
+        m.row(*[types.InlineKeyboardButton(t, callback_data=d) for t, d in row])
+    return m
+
+
+BACK = ("‹  Назад", "n:main")
+
+
+def menu(uid=None, page="main"):
     s = sessions.get(uid, {}) if uid else {}
-    inten = s.get("intensity", "средняя")
-    xf = s.get("xf", "средний")
-    m = types.InlineKeyboardMarkup(row_width=2)
-    B = types.InlineKeyboardButton
-    m.add(B("🐌 Slowed", callback_data="slowed"), B("⚡ Speed up", callback_data="speed"))
-    m.add(B("🎧 8D", callback_data="d8"), B("🔊 Бас", callback_data="bass"))
-    m.add(B("🌊 Reverb", callback_data="reverb"), B("📈 Громкость", callback_data="norm"))
-    m.add(B("🎚 Fade", callback_data="fade"), B("🎛 Эквалайзер", callback_data="eq"))
-    m.add(B("🎤 Минус (без голоса)", callback_data="minus"), B("🗣 Только вокал", callback_data="vocals"))
-    m.add(B("✂️ Обрезать", callback_data="trim"))
-    m.add(B("🖼 Обложка", callback_data="cover"), B("📝 Название", callback_data="title"))
-    m.add(B("🎤 Исполнитель", callback_data="artist"), B("🔗 Склеить", callback_data="merge"))
-    m.add(B("🎚 Мэшап", callback_data="mash"), B(f"↔️ Переход: {xf}", callback_data="xf"))
-    m.add(B(f"⚙️ Сила: {inten}", callback_data="intensity"), B("♻️ Сброс", callback_data="reset"))
-    m.add(B("🎙 В голосовое", callback_data="voice"), B("⭕ Кружок", callback_data="note"))
-    m.add(B("🤖 ИИ-настроение", callback_data="ai"), B("✅ Прислать", callback_data="send"))
-    return m
+    if page == "fx":
+        return kb([
+            [("Slowed", "fx:slowed"), ("Speed up", "fx:speed"), ("8D", "fx:d8")],
+            [("Бас", "fx:bass"), ("Reverb", "fx:reverb"), ("Громкость", "fx:norm")],
+            [("EQ басы", "fx:eq_bass"), ("EQ голос", "fx:eq_voice"), ("EQ высокие", "fx:eq_treble")],
+            [(f"Сила  ·  {s.get('intensity', 'средняя')}", "o:int")],
+            [BACK],
+        ])
+    if page == "vocal":
+        return kb([
+            [("Минус  ·  без голоса", "fx:minus")],
+            [("Акапелла  ·  только голос", "fx:vocals")],
+            [BACK],
+        ])
+    if page == "merge":
+        return kb([
+            [("Склеить подряд", "m:merge"), ("Мэшап внахлёст", "m:mash")],
+            [(f"Переход  ·  {s.get('xf', 'средний')}", "o:xf")],
+            [BACK],
+        ])
+    if page == "tags":
+        return kb([
+            [("Название", "t:title"), ("Исполнитель", "t:artist")],
+            [("Обложка", "t:cover")],
+            [BACK],
+        ])
+    if page == "export":
+        return kb([
+            [("Голосовое", "x:voice"), ("Кружок", "x:note")],
+            [BACK],
+        ])
+    return kb([
+        [("🎚  Эффекты", "n:fx"), ("🎤  Вокал", "n:vocal")],
+        [("✂️  Обрезать", "do:trim"), ("📜  Текст", "do:lyrics")],
+        [("🔗  Склейка", "n:merge"), ("🏷  Теги", "n:tags")],
+        [("📤  Экспорт", "n:export"), ("↺  Сброс", "do:reset")],
+        [("✓  Готово", "do:done")],
+    ])
 
 
-def eq_menu():
-    m = types.InlineKeyboardMarkup(row_width=2)
-    B = types.InlineKeyboardButton
-    m.add(B("Басы +", callback_data="eq_bass"), B("Голос +", callback_data="eq_voice"))
-    m.add(B("Высокие +", callback_data="eq_treble"), B("↩️ Назад", callback_data="back"))
-    return m
+def show_page(c, uid, page):
+    try:
+        bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id,
+                                      reply_markup=menu(uid, page))
+    except Exception as e:
+        if "not modified" not in str(e):
+            log(f"Не смог обновить меню: {e}")
 
 
-# ------- приём аудио -------
+def prompt(chat, uid, text, mode):
+    sessions[uid]["await"] = mode
+    bot.send_message(chat, text, parse_mode="HTML",
+                     reply_markup=kb([[("Отмена", "do:cancel")]]))
+
+
+# ======================= приём аудио =======================
+AUDIO_EXT = (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma")
+
+
 def download_as_mp3(uid, file_id, fname):
     info = bot.get_file(file_id)
     data = bot.download_file(info.file_path)
@@ -403,38 +514,46 @@ def download_as_mp3(uid, file_id, fname):
     try:
         run(["-i", tmp, "-map", "0:a", "-c:a", "libmp3lame", "-b:a", "256k", out])
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        _rm(tmp)
     return out
 
 
 def handle_incoming_audio(message, file_id, fname, title="", artist=""):
     uid = message.from_user.id
+    chat = message.chat.id
     pending = sessions.get(uid, {}).get("await")
     if uid in sessions and pending in ("merge2", "mash2"):
-        try:
-            second = download_as_mp3(uid, file_id, fname)
-        except Exception as e:
-            bot.reply_to(message, f"Файл не принят (лимит ~20 МБ): {e}")
-            return
-        do_merge(message, second, "mash" if pending == "mash2" else "merge")
+        with Busy(chat, "⏳ Склеиваю…"):
+            try:
+                second = download_as_mp3(uid, file_id, fname)
+            except Exception as e:
+                bot.reply_to(message, f"Файл не принят (лимит ~20 МБ): {e}")
+                return
+            do_merge(message, second, "mash" if pending == "mash2" else "merge")
         return
     try:
         orig = download_as_mp3(uid, file_id, fname)
     except Exception as e:
         bot.reply_to(message, f"Файл слишком большой или недоступен (лимит ботов ~20 МБ). {e}")
         return
+    drop_old_menu(uid)
+    old = sessions.get(uid)
+    if old and old.get("stems"):
+        shutil.rmtree(os.path.join(WORK, f"{uid}_sep"), ignore_errors=True)
     base = os.path.join(WORK, f"{uid}_orig.mp3")
     shutil.move(orig, base)
+    g_artist, g_title, _ = guess_from_fname(fname)
     sessions[uid] = {
-        "orig": base, "base": base,
-        "title": title or read_tag(base, "title"),
-        "artist": artist or read_tag(base, "artist"),
+        "orig": base, "base": base, "fname": fname,
+        "title": title or read_tag(base, "title") or g_title,
+        "artist": artist or read_tag(base, "artist") or g_artist,
         "cover": None, "await": None, "intensity": "средняя", "xf": "средний",
+        "applied": [], "dur": probe_dur(base), "menu_msg": None,
     }
-    dur = probe_dur(base)
-    bot.reply_to(message, f"Трек принят ({int(dur//60)}:{int(dur % 60):02d}). Выбери действие 👇",
-                 reply_markup=menu(uid))
+    s = sessions[uid]
+    msg = bot.send_message(chat, f"{track_line(uid)}\n<i>{fmt_dur(s['dur'])}</i>\n\nВыбери раздел 👇",
+                           parse_mode="HTML", reply_markup=menu(uid))
+    s["menu_msg"] = (chat, msg.message_id)
 
 
 @bot.message_handler(content_types=["audio"])
@@ -453,13 +572,13 @@ def on_voice_msg(message):
 def on_doc(message):
     d = message.document
     ext = os.path.splitext(d.file_name or "")[1].lower()
-    if ext in (".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma"):
+    if ext in AUDIO_EXT:
         handle_incoming_audio(message, d.file_id, d.file_name or "audio.mp3")
     else:
         bot.reply_to(message, "Пришли аудиофайл (mp3, wav, m4a, flac…).")
 
 
-# ------- обложка / текст -------
+# ======================= обложка / текст =======================
 @bot.message_handler(content_types=["photo"])
 def on_photo(message):
     uid = message.from_user.id
@@ -479,44 +598,47 @@ def on_photo(message):
     except Exception:
         sessions[uid]["cover"] = cov
     sessions[uid]["await"] = None
-    send_result(message.chat.id, uid, "Обложка добавлена")
+    send_result(message.chat.id, uid, "✓ Обложка")
+
+
+START_TEXT = (
+    "<b>Music Editor</b>\n"
+    "Пришли песню — mp3, m4a, wav или голосовое.\n\n"
+    "🎚  Slowed · Speed up · 8D · Бас · Reverb · EQ\n"
+    "🎤  Минус и акапелла\n"
+    "✂️  Обрезка · 🏷 название, исполнитель, обложка\n"
+    "🔗  Склейка и мэшап двух треков\n"
+    "📜  Текст песни — любой язык\n"
+    "📤  Голосовое и кружок\n\n"
+    "<i>Или просто напиши «Исполнитель - Название» — пришлю текст песни.</i>"
+)
 
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def on_text(message):
     uid = message.from_user.id
+    chat = message.chat.id
     txt = (message.text or "").strip()
     if txt.startswith("/start") or txt.startswith("/help"):
-        bits = ["slowed, speed up, 8D, бас, reverb, громкость, fade, эквалайзер, минус (караоке)",
-                "обрезка, обложка, название, исполнитель, склейка, мэшап, голосовое, кружок"]
-        extra = []
-        extra.append("✅ минус и акапелла через нейросеть" if DEMUCS
-                     else "ℹ️ чистый минус: установи Demucs (VPS_SETUP.md)")
-        extra.append("✅ умный подбор темпа при склейке" if HAVE_LIBROSA
-                     else "ℹ️ подбор темпа: установи librosa (install_ai.bat)")
-        extra.append("✅ ИИ-советчик включён" if HAVE_AI
-                     else "ℹ️ ИИ-советчик: нужен ключ Claude (см. README)")
-        bot.reply_to(message, "Пришли песню (аудио) — дам кнопки:\n• " + "\n• ".join(bits) +
-                     "\n" + "\n".join(extra))
+        bot.send_message(chat, START_TEXT, parse_mode="HTML")
         return
-    if uid not in sessions:
-        bot.reply_to(message, "Пришли песню, чтобы начать.")
+    if txt.startswith("/"):
         return
-    s = sessions[uid]
-    mode = s.get("await")
+    s = sessions.get(uid)
+    mode = s.get("await") if s else None
     if mode == "title":
         s["title"] = txt; s["await"] = None
-        send_result(message.chat.id, uid, f"Название: {txt}")
+        send_result(chat, uid, "✓ Название")
     elif mode == "artist":
         s["artist"] = txt; s["await"] = None
-        send_result(message.chat.id, uid, f"Исполнитель: {txt}")
+        send_result(chat, uid, "✓ Исполнитель")
     elif mode == "trim":
         do_trim(message, txt)
-    elif mode == "ai":
-        s["await"] = None
-        ai_handle(message, txt)
     else:
-        bot.reply_to(message, "Выбери действие кнопкой 👇", reply_markup=menu(uid))
+        # любой текст = поиск текста песни
+        if s:
+            s["await"] = None
+        send_lyrics(chat, uid, query=txt)
 
 
 def parse_time(t):
@@ -547,10 +669,179 @@ def do_trim(message, txt):
         bot.reply_to(message, f"Не удалось обрезать: {e}")
         return
     _swap_base(s, out); s["await"] = None
-    send_result(message.chat.id, uid, f"Обрезано: {int(start)}–{int(end)} сек")
+    s["applied"].append(f"обрезка {fmt_dur(start)}–{fmt_dur(end)}")
+    send_result(message.chat.id, uid)
 
 
-# ------- склейка / мэшап -------
+# ======================= текст песни =======================
+LRCLIB = "https://lrclib.net/api/search"
+UA = "MusicEditorTelegramBot/1.0"
+GENERIC_NAMES = {"voice", "audio", "track", "song", "unknown", "music", "record", "new", "file"}
+
+
+def guess_from_fname(fname):
+    """«Artist - Title (Official Video).mp3» → ('Artist', 'Title', 'Artist Title')."""
+    n = os.path.splitext(os.path.basename(fname or ""))[0]
+    n = re.sub(r"_+", " ", n)
+    n = re.sub(r"[\(\[][^\)\]]*(official|video|audio|lyric|клип|премьера|music|mv|hd|4k|remaster)"
+               r"[^\)\]]*[\)\]]", "", n, flags=re.I)
+    n = re.sub(r"\s+", " ", n).strip(" -–—.")
+    if not n or n.lower() in GENERIC_NAMES or re.fullmatch(r"[\d\s\-]+", n):
+        return "", "", ""
+    parts = re.split(r"\s+[-–—]\s+", n, maxsplit=1)
+    if len(parts) == 2:
+        return parts[0].strip(), parts[1].strip(), n
+    return "", n, n
+
+
+def http_json(url, params):
+    req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params),
+                                 headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def strip_lrc(synced):
+    return "\n".join(re.sub(r"^\s*(\[\d+:\d+(?:\.\d+)?\])+\s*", "", ln)
+                     for ln in synced.splitlines())
+
+
+def pick_best(results, dur=None):
+    good = []
+    for r in results or []:
+        text = (r.get("plainLyrics") or "").strip() or strip_lrc(r.get("syncedLyrics") or "").strip()
+        if not text or r.get("instrumental"):
+            continue
+        diff = abs((r.get("duration") or 0) - dur) if dur else 0
+        good.append((diff, r, text))
+    if not good:
+        return None
+    good.sort(key=lambda x: x[0])
+    diff, r, text = good[0]
+    return {"artist": r.get("artistName") or "", "title": r.get("trackName") or "", "text": text}
+
+
+def lrclib_find(artist="", title="", q="", dur=None):
+    tries = []
+    if title:
+        p = {"track_name": title}
+        if artist:
+            p["artist_name"] = artist
+        tries.append(p)
+    qq = q or " ".join(x for x in (artist, title) if x)
+    if qq:
+        tries.append({"q": qq})
+    for p in tries:
+        try:
+            best = pick_best(http_json(LRCLIB, p), dur)
+        except Exception as e:
+            log(f"LRCLIB: {e}")
+            best = None
+        if best:
+            return best
+    return None
+
+
+def text_chunks(text, limit=3800):
+    out, cur = [], ""
+    for line in text.splitlines():
+        while len(line) > limit:
+            if cur:
+                out.append(cur); cur = ""
+            out.append(line[:limit]); line = line[limit:]
+        if len(cur) + len(line) + 1 > limit:
+            out.append(cur); cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        out.append(cur)
+    return out
+
+
+def send_long(chat, header, text, markup=None):
+    parts = text_chunks(text.strip())
+    for i, part in enumerate(parts):
+        body = (header + "\n\n" if i == 0 else "") + esc(part.rstrip())
+        bot.send_message(chat, body, parse_mode="HTML",
+                         reply_markup=markup if i == len(parts) - 1 else None)
+
+
+def lyrics_kb(uid, found):
+    row = [("✏️  Другой запрос", "ly:ask")]
+    if WHISPER and uid in sessions:
+        row.append(("🎙  По голосу", "ly:asr"))
+    return kb([row])
+
+
+def send_lyrics(chat, uid, query=None):
+    s = sessions.get(uid)
+    if query:
+        artist, title, q = guess_from_fname(query + ".x")
+        q = query
+    elif s:
+        artist, title = s.get("artist") or "", s.get("title") or ""
+        q = ""
+        if not title:
+            artist, title, q = guess_from_fname(s.get("fname"))
+    else:
+        artist = title = q = ""
+    if not (title or q):
+        no_name(chat, uid)
+        return
+    dur = s.get("dur") if (s and not query) else None
+    bot.send_chat_action(chat, "typing")
+    res = lrclib_find(artist, title, q, dur)
+    if res:
+        head = "📜 <b>" + esc(res["title"]) + "</b>" + \
+               (f"  ·  {esc(res['artist'])}" if res["artist"] else "")
+        send_long(chat, head, res["text"], lyrics_kb(uid, True))
+        return
+    no_name(chat, uid, " ".join(x for x in (artist, title) if x) or q)
+
+
+def no_name(chat, uid, what=""):
+    msg = (f"Не нашёл текст «{esc(what)}» в базе." if what else
+           "Не знаю название этой песни.")
+    msg += "\nНапиши: <code>Исполнитель - Название</code>"
+    if uid in sessions:
+        if WHISPER:
+            msg += "\nили нажми «По голосу» — нейросеть расшифрует вокал (любой язык)."
+        else:
+            msg += "\n<i>Для узбекских и редких песен включи распознавание по голосу — install_lyrics.bat</i>"
+        sessions[uid]["await"] = "lyrics_q"
+    bot.send_message(chat, msg, parse_mode="HTML", reply_markup=lyrics_kb(uid, False))
+
+
+def transcribe_track(chat, uid):
+    s = sessions[uid]
+    note = "🎙 Слушаю вокал… это займёт несколько минут."
+    with Busy(chat, note, "typing"):
+        src = s["orig"]
+        if DEMUCS:
+            try:
+                src = separate(uid, s["orig"])["vocals"]   # чистый голос → точнее
+            except Exception as e:
+                log(f"Demucs для текста не сработал, распознаю по миксу: {e}")
+        wav = os.path.join(WORK, f"{uid}_asr.wav")
+        run(["-i", src, "-ac", "1", "-ar", "16000", wav])
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        cmd = WHISPER + [TRANSCRIBE, wav, WHISPER_MODEL] + ([WHISPER_LANG] if WHISPER_LANG else [])
+        log("Whisper: распознаю текст…")
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        _rm(wav)
+    if p.returncode != 0:
+        raise RuntimeError("Whisper не смог: " + p.stderr.decode("utf-8", "replace")[-500:])
+    out = p.stdout.decode("utf-8", "replace").strip().splitlines()
+    lang = out[0].replace("LANG:", "").strip() if out and out[0].startswith("LANG:") else "?"
+    text = "\n".join(out[1:]).strip()
+    if not text:
+        bot.send_message(chat, "Голос не распознан — возможно, в треке нет вокала.")
+        return
+    head = (f"🎙 <b>{esc(s.get('title') or 'Текст по голосу')}</b>  ·  язык: {esc(lang)}\n"
+            "<i>Автоматическая расшифровка — возможны ошибки</i>")
+    send_long(chat, head, text)
+
+
+# ======================= склейка / мэшап =======================
 def detect_bpm(path):
     if not HAVE_LIBROSA:
         return None
@@ -580,11 +871,7 @@ def do_merge(message, second_path, mode="merge"):
                 bfix = tmp
                 info.append(f"темп {bb:.0f}→{ba:.0f}")
             except Exception:
-                info.append(f"BPM {ba:.0f}/{bb:.0f}")
-        else:
-            info.append(f"BPM {ba:.0f}/{bb:.0f}")
-    elif not HAVE_LIBROSA:
-        info.append("без бит-мэтчинга")
+                pass
 
     out = tmpname(uid)
     try:
@@ -593,30 +880,28 @@ def do_merge(message, second_path, mode="merge"):
                  "[0:a]volume=1[x];[1:a]volume=0.85[y];"
                  "[x][y]amix=inputs=2:duration=longest:normalize=0,dynaudnorm",
                  "-c:a", "libmp3lame", "-b:a", "256k", out])
-            head = "🎚 Мэшап внахлёст"
+            head = "мэшап"
         else:
             da, db = probe_dur(a), probe_dur(bfix)
             xf = max(1.5, min(XF[s.get("xf", "средний")], da / 2, db / 2))
             run(["-i", a, "-i", bfix, "-filter_complex",
                  f"[0:a][1:a]acrossfade=d={xf:.1f}:c1=tri:c2=tri",
                  "-c:a", "libmp3lame", "-b:a", "256k", out])
-            head = f"🔗 Склеено (переход {xf:.0f}с)"
+            head = f"склейка {xf:.0f}с"
     except Exception as e:
         bot.send_message(message.chat.id, f"Не удалось: {e}")
         s["await"] = None
         return
     _swap_base(s, out)
     s["await"] = None
-    if b != s["orig"] and os.path.exists(b):
-        try:
-            os.remove(b)
-        except OSError:
-            pass
-    tail = (" · " + " · ".join(info)) if info else ""
-    send_result(message.chat.id, uid, head + tail)
+    for f in (b, bfix):
+        if f != s["orig"]:
+            _rm(f)
+    s["applied"].append(head + ("" if not info else f" ({info[0]})"))
+    send_result(message.chat.id, uid)
 
 
-# ------- экспорт -------
+# ======================= экспорт =======================
 def export_voice(chat_id, uid):
     s = sessions[uid]
     out = os.path.join(WORK, f"{uid}_voice.ogg")
@@ -645,165 +930,127 @@ def export_note(chat_id, uid):
         bot.send_message(chat_id, "Кружок обрезан до 60 сек (ограничение Telegram).")
 
 
-# ------- ИИ-советчик -------
-AI_VOCAB = ["slowed", "speed", "d8", "bass", "reverb", "norm", "fade",
-            "eq_bass", "eq_voice", "eq_treble", "minus", "vocals"]
-
-
-def ai_plan(desc):
-    client = Anthropic(api_key=AI_KEY)
-    system = (
-        "Ты подбираешь аудиоэффекты для песни по описанию настроения от пользователя. "
-        "Используй ТОЛЬКО эти эффекты (их коды): "
-        "slowed (медленно+реверб), speed (быстрее/nightcore), d8 (8D-объём), bass (бас+), "
-        "reverb (эхо/объём), norm (ровная громкость), fade (плавный вход/выход), "
-        "eq_bass, eq_voice, eq_treble (эквалайзер), minus (убрать вокал/караоке), vocals (оставить только голос). "
-        "Верни СТРОГО JSON без пояснений в формате: "
-        "{\"mood\":\"<2-4 слова по-русски>\",\"intensity\":\"слабая|средняя|сильная\","
-        "\"steps\":[\"<код>\", ...]}. 1–4 эффекта, по порядку применения."
-    )
-    msg = client.messages.create(
-        model=AI_MODEL, max_tokens=400, system=system,
-        messages=[{"role": "user", "content": desc}],
-    )
-    txt = "".join(getattr(b, "text", "") for b in msg.content if getattr(b, "type", "") == "text")
-    m = re.search(r"\{.*\}", txt, re.S)
-    if not m:
-        raise ValueError("ИИ не вернул план")
-    data = json.loads(m.group(0))
-    steps = [s for s in data.get("steps", []) if s in AI_VOCAB][:4]
-    if not steps:
-        raise ValueError("ИИ не выбрал подходящих эффектов")
-    data["steps"] = steps
-    return data
-
-
-def ai_handle(message, desc):
-    uid = message.from_user.id
-    s = sessions[uid]
-    if not HAVE_AI:
-        bot.reply_to(message, "ИИ-советчик не настроен. Нужен ключ Claude API в config.ini "
-                              "(секция [ai]) и  pip install anthropic. Подробности в README.")
-        return
-    bot.send_chat_action(message.chat.id, "typing")
-    try:
-        plan = ai_plan(desc)
-    except Exception as e:
-        bot.reply_to(message, f"ИИ не смог подобрать: {e}")
-        return
-    if plan.get("intensity") in INT:
-        s["intensity"] = plan["intensity"]
-    labels = []
-    for st in plan["steps"]:
-        try:
-            lbl = do_effect(uid, st)
-            if lbl:
-                labels.append(lbl)
-        except Exception:
-            pass
-    mood = plan.get("mood", "готово")
-    send_result(message.chat.id, uid, f"🤖 {mood}: " + (", ".join(labels) if labels else "—"))
-
-
-# ------- кнопки -------
+# ======================= кнопки =======================
 @bot.callback_query_handler(func=lambda c: True)
 def on_cb(c):
     uid = c.from_user.id
+    chat = c.message.chat.id
+    act = c.data or ""
+
+    if act == "ly:ask" and uid not in sessions:
+        bot.answer_callback_query(c.id)
+        bot.send_message(chat, "Напиши: <code>Исполнитель - Название</code>", parse_mode="HTML")
+        return
     if uid not in sessions:
         bot.answer_callback_query(c.id, "Сначала пришли песню")
         return
     s = sessions[uid]
-    act = c.data
-    chat = c.message.chat.id
-    bot.answer_callback_query(c.id)
-    try:
-        if act in ("slowed", "speed", "d8", "bass", "reverb", "norm", "fade",
-                   "eq_bass", "eq_voice", "eq_treble", "minus", "vocals"):
-            if act in ("minus", "vocals") and DEMUCS:
-                bot.send_message(chat, "⏳ Нейросеть отделяет голос от музыки, это 1–4 минуты…")
-                bot.send_chat_action(chat, "upload_audio")
-            lbl = do_effect(uid, act)
-            if lbl == "NO_DEMUCS":
-                bot.send_message(chat, "«Только вокал» работает через нейросеть Demucs. "
-                                       "Она не установлена — см. VPS_SETUP.md, раздел про Demucs.")
-            elif lbl is None:
-                bot.send_message(chat, "Трек слишком короткий для этого эффекта.")
-            else:
-                send_result(chat, uid, lbl)
-        elif act == "eq":
-            bot.send_message(chat, "Выбери эквалайзер:", reply_markup=eq_menu())
-        elif act == "back":
-            bot.send_message(chat, "Меню:", reply_markup=menu(uid))
-        elif act == "trim":
-            s["await"] = "trim"
-            bot.send_message(chat, "Пришли отрезок: начало конец.\nПример:  0:15 1:20")
-        elif act == "cover":
-            s["await"] = "cover"
-            bot.send_message(chat, "Пришли фото — станет обложкой.")
-        elif act == "title":
-            s["await"] = "title"
-            bot.send_message(chat, "Пришли новое название:")
-        elif act == "artist":
-            s["await"] = "artist"
-            bot.send_message(chat, "Пришли нового исполнителя:")
-        elif act == "merge":
-            s["await"] = "merge2"
-            tip = "Бот подберёт темп и плавно склеит." if HAVE_LIBROSA else "Будет плавный кроссфейд."
-            bot.send_message(chat, "Пришли ВТОРОЙ трек — приклею его к текущему.\n" + tip)
-        elif act == "mash":
-            s["await"] = "mash2"
-            tip = "Бот подгонит темп и наложит треки друг на друга." if HAVE_LIBROSA \
-                else "Наложу треки друг на друга."
-            bot.send_message(chat, "Пришли ВТОРОЙ трек для мэшапа (звучат одновременно).\n" + tip)
-        elif act == "xf":
-            cur = s.get("xf", "средний")
-            s["xf"] = XF_ORDER[(XF_ORDER.index(cur) + 1) % len(XF_ORDER)]
-            _refresh(chat, c, uid)
-        elif act == "intensity":
+    kind, _, arg = act.partition(":")
+
+    # мгновенные действия — без лишних сообщений
+    if kind == "n":
+        bot.answer_callback_query(c.id)
+        show_page(c, uid, arg)
+        return
+    if kind == "o":
+        if arg == "int":
             cur = s.get("intensity", "средняя")
             s["intensity"] = INT_ORDER[(INT_ORDER.index(cur) + 1) % len(INT_ORDER)]
-            _refresh(chat, c, uid)
-        elif act == "ai":
-            if not HAVE_AI:
-                bot.send_message(chat, "ИИ-советчик не настроен (нужен ключ Claude API в config.ini "
-                                       "[ai] и pip install anthropic). См. README.")
+            bot.answer_callback_query(c.id, f"Сила: {s['intensity']}")
+            show_page(c, uid, "fx")
+        else:
+            cur = s.get("xf", "средний")
+            s["xf"] = XF_ORDER[(XF_ORDER.index(cur) + 1) % len(XF_ORDER)]
+            bot.answer_callback_query(c.id, f"Переход: {s['xf']}")
+            show_page(c, uid, "merge")
+        return
+    if act == "fx:vocals" and not DEMUCS:
+        bot.answer_callback_query(c.id, "Акапелла работает через нейросеть Demucs — она не "
+                                        "установлена (см. VPS_SETUP.md).", show_alert=True)
+        return
+    if act == "ly:asr" and not WHISPER:
+        bot.answer_callback_query(c.id, "Распознавание по голосу не установлено — "
+                                        "запусти install_lyrics.bat.", show_alert=True)
+        return
+
+    bot.answer_callback_query(c.id)
+    try:
+        if kind == "fx" and arg in FX_NAMES:
+            slow = arg in ("minus", "vocals") and DEMUCS
+            text = "⏳ Нейросеть отделяет голос от музыки… 1–4 минуты" if slow else "⏳ Обрабатываю…"
+            with Busy(chat, text):
+                lbl = do_effect(uid, arg)
+            if lbl:
+                s["applied"].append(lbl)
+                send_result(chat, uid)
+        elif kind == "m":
+            s["await"] = "merge2" if arg == "merge" else "mash2"
+            tip = " Темп подгоню автоматически." if HAVE_LIBROSA else ""
+            what = ("приклею его после текущего с плавным переходом" if arg == "merge"
+                    else "наложу на текущий — будут звучать одновременно")
+            prompt(chat, uid, f"Пришли <b>второй трек</b> — {what}.{tip}", s["await"])
+        elif kind == "t":
+            if arg == "title":
+                prompt(chat, uid, "Пришли новое <b>название</b>:", "title")
+            elif arg == "artist":
+                prompt(chat, uid, "Пришли нового <b>исполнителя</b>:", "artist")
             else:
-                s["await"] = "ai"
-                bot.send_message(chat, "Опиши настроение словами — подберу эффекты.\n"
-                                       "Напр.: «сделай грустно и медленно», «энергично для спортзала», "
-                                       "«убери голос, нужен минус».")
-        elif act == "reset":
-            _swap_base(s, s["orig"]); s["base"] = s["orig"]
-            s["cover"] = None; s["await"] = None
-            bot.send_message(chat, "Вернул оригинал.", reply_markup=menu(uid))
-        elif act == "voice":
-            export_voice(chat, uid)
-        elif act == "note":
-            export_note(chat, uid)
-        elif act == "send":
-            send_result(chat, uid, "✅ Итоговый трек")
+                prompt(chat, uid, "Пришли <b>фото</b> — станет обложкой.", "cover")
+        elif kind == "x":
+            with Busy(chat, "⏳ Готовлю…", "record_voice" if arg == "voice" else "record_video_note"):
+                (export_voice if arg == "voice" else export_note)(chat, uid)
+        elif act == "do:trim":
+            prompt(chat, uid, f"Пришли отрезок: <code>начало конец</code>\n"
+                              f"Например: <code>0:15 1:20</code>  ·  длина трека {fmt_dur(probe_dur(s['base']))}",
+                   "trim")
+        elif act == "do:lyrics":
+            send_lyrics(chat, uid)
+        elif act == "ly:ask":
+            prompt(chat, uid, "Напиши: <code>Исполнитель - Название</code>", "lyrics_q")
+        elif act == "ly:asr":
+            transcribe_track(chat, uid)
+        elif act == "do:cancel":
+            s["await"] = None
+            try:
+                bot.delete_message(chat, c.message.message_id)
+            except Exception:
+                pass
+        elif act == "do:reset":
+            _swap_base(s, s["orig"])
+            s.update(cover=None, applied=[], **{"await": None})
+            send_result(chat, uid, "↺ Вернул оригинал")
+        elif act == "do:done":
+            mm = s.get("menu_msg")
+            if mm and mm[1] == c.message.message_id and c.message.content_type == "audio":
+                try:
+                    bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=None)
+                except Exception:
+                    pass
+                s["menu_msg"] = None
+                bot.send_message(chat, "✓ Трек готов — сохрани его из сообщения выше.\n"
+                                       "Пришли новую песню, когда захочешь.")
+            else:
+                send_result(chat, uid, "✓ Готово", keyboard=False)
     except Exception as e:
         log(f"Ошибка на кнопке {act}: {e}")
         bot.send_message(chat, f"Ошибка: {str(e)[-700:]}")
 
 
-def _refresh(chat, c, uid):
-    try:
-        bot.edit_message_reply_markup(chat, c.message.message_id, reply_markup=menu(uid))
-    except Exception:
-        bot.send_message(chat, "Обновлено.", reply_markup=menu(uid))
-
-
 def main():
     me = bot.get_me()
-    print("=" * 54)
+    try:
+        bot.set_my_commands([types.BotCommand("start", "Как пользоваться")])
+    except Exception:
+        pass
+    print("=" * 56)
     print(f"  Song-бот @{me.username} запущен.")
     print(f"  ffmpeg: {FFMPEG}")
-    print(f"  Бит-мэтчинг (librosa): {'ВКЛ' if HAVE_LIBROSA else 'выкл'}")
-    print(f"  Нейросеть-минус (Demucs): {'ВКЛ (' + ' '.join(DEMUCS) + ')' if DEMUCS else 'выкл'}")
-    print(f"  ИИ-советчик (Claude {AI_MODEL}): {'ВКЛ' if HAVE_AI else 'выкл'}")
+    print(f"  Подбор темпа (librosa):   {'ВКЛ' if HAVE_LIBROSA else 'выкл'}")
+    print(f"  Минус/акапелла (Demucs):  {'ВКЛ (' + ' '.join(DEMUCS) + ')' if DEMUCS else 'выкл'}")
+    print(f"  Текст по голосу (Whisper): {'ВКЛ (' + ' '.join(WHISPER) + ', ' + WHISPER_MODEL + ')' if WHISPER else 'выкл'}")
+    print("  Текст из базы (LRCLIB):   ВКЛ")
     print("  Закрой окно, чтобы остановить.")
-    print("=" * 54)
+    print("=" * 56)
     log("Жду песню…")
     while True:
         try:

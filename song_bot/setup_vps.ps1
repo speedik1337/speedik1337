@@ -43,6 +43,6 @@ python -m pip install pyTelegramBotAPI
 Write-Host "`n=== Базовая установка завершена ===" -ForegroundColor Green
 Write-Host "Дальше:" -ForegroundColor Cyan
 Write-Host "  - Впиши токен в config.ini"
-Write-Host "  - (необязательно) подбор темпа + ИИ:  python -m pip install librosa anthropic"
+Write-Host "  - (необязательно) подбор темпа:  python -m pip install librosa"
 Write-Host "  - Запусти бота:  python bot.py   (или двойной клик по start_bot.bat)"
 Write-Host "`nЕсли 'python' или 'ffmpeg' не находятся — ЗАКРОЙ и снова ОТКРОЙ PowerShell." -ForegroundColor Yellow
