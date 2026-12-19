@@ -1,0 +1,264 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+html,body{margin:0;width:1920px;height:1080px;overflow:hidden;background:#2b2f33;font-family:Inter,sans-serif}
+#left{position:absolute;left:20px;top:35px;width:1180px;height:1010px;border-radius:10px;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.45)}
+#panel{position:absolute;left:1230px;top:35px;width:650px;height:1010px;color:#f3efe7}
+#stepn{font-size:24px;letter-spacing:.18em;color:#f2a33a;font-weight:700;text-transform:uppercase}
+#ttl{font-family:"DejaVu Serif",serif;font-size:50px;line-height:1.1;margin:14px 0 26px}
+#lines div{font-size:27px;line-height:1.36;margin:0 0 15px;padding-left:30px;position:relative}
+#lines div:before{content:"";position:absolute;left:4px;top:14px;width:11px;height:11px;border-radius:50%;background:#f2a33a}
+#lines div.h{padding-left:0;color:#f2a33a;font-weight:600}
+#lines div.h:before{display:none}
+#lines b{color:#ffd27a}
+#mini{position:absolute;left:1230px;bottom:35px;width:150px;height:205px}
+#mini img{width:150px;height:205px;opacity:.9;border-radius:3px}
+#mrect{position:absolute;border:2.5px solid #ff4a4a;box-sizing:border-box}
+#minil{position:absolute;left:1395px;bottom:35px;font-size:19px;color:#a9a39a;width:480px;line-height:1.4}
+#prog{position:absolute;left:20px;bottom:14px;width:1180px;height:6px;background:#454a50;border-radius:3px}
+#progf{height:6px;background:#f2a33a;border-radius:3px;width:0}
+.la path,.la rect,.la circle,.la polygon,.la ellipse{fill:#fff!important;stroke:#222!important}
+.la line{stroke:#222!important}
+.la [stroke="none"],.la path:not([stroke]),.la rect:not([stroke]),.la circle:not([stroke]),.la polygon:not([stroke]){stroke-width:0.2!important}
+.la text{fill:#222!important}
+.la [opacity]:not(#color){opacity:1!important}
+.la [fill-opacity]{fill-opacity:1!important}
+.la [fill="none"]{fill:none!important}
+.la .paper{fill:#fdfcf9!important;stroke:none!important}
+.la > rect:first-of-type{fill:#3a3f44!important;stroke:none!important}
+.la #ov *{stroke:none}
+.la #ov .rl{stroke:#e0262b!important;fill:none!important}
+.la #ov .rf{fill:#e0262b!important;stroke:none!important}
+.la #ov .rb{fill:rgba(224,38,43,.07)!important;stroke:#e0262b!important}
+.la #ov text{fill:#e0262b!important;font-family:Inter;font-weight:700}
+.la #ov text.wt{fill:#fff!important}
+.la #ov .lab{fill:#fff!important;stroke:#e0262b!important}
+</style></head><body>
+<div id="left">%%SHEET%%</div>
+<div id="panel"><div id="stepn"></div><div id="ttl"></div><div id="lines"></div></div>
+<div id="mini"><img id="miniimg"><div id="mrect"></div></div>
+<div id="minil">Красная рамка — где мы сейчас на планшете.<br>Все размеры — в сантиметрах на листе,<br>от <b style="color:#ffd27a">левого</b> и <b style="color:#ffd27a">верхнего</b> края.</div>
+<div id="prog"><div id="progf"></div></div>
+<script>
+const SH = document.getElementById('sheet'), OV = document.getElementById('ov');
+document.getElementById('miniimg').src = document.getElementById('color').getAttribute('xlink:href');
+const NS = 'http://www.w3.org/2000/svg';
+// ---------- оверлеи (мм листа)
+function el(tag, a, txt){ const e=document.createElementNS(NS,tag); for(const k in a) e.setAttribute(k,a[k]); if(txt!=null) e.textContent=txt; return e; }
+function G(){ return el('g',{}); }
+function L(g,x1,y1,x2,y2,w=0.5,dash){ g.appendChild(el('line',{x1,y1,x2,y2,class:'rl','stroke-width':w,...(dash?{'stroke-dasharray':dash}:{})})); }
+function T(g,x,y,s,size=4,anchor='middle'){ g.appendChild(el('text',{x,y,'font-size':size,'text-anchor':anchor},s)); }
+function TB(g,x,y,s,size=4,anchor='middle'){ // подпись на белой плашке
+  const w=s.length*size*0.56+size*0.8, h=size*1.35; const x0=anchor==='middle'?x-w/2:(anchor==='end'?x-w:x);
+  g.appendChild(el('rect',{x:x0,y:y-h*0.78,width:w,height:h,rx:h*0.25,class:'lab','stroke-width':size*0.06}));
+  T(g,x0+w/2,y,s,size,'middle'); }
+function ARR(g,x1,y1,x2,y2,w=0.5){ L(g,x1,y1,x2,y2,w); const a=Math.atan2(y2-y1,x2-x1), s=w*4;
+  for (const [px,py,b] of [[x2,y2,a],[x1,y1,a+Math.PI]]) g.appendChild(el('path',{d:`M${px},${py} L${px-s*Math.cos(b-0.4)},${py-s*Math.sin(b-0.4)} L${px-s*Math.cos(b+0.4)},${py-s*Math.sin(b+0.4)} Z`,class:'rf'})); }
+function DOT(g,x,y,r=1){ g.appendChild(el('circle',{cx:x,cy:y,r,class:'rf'})); }
+function BOX(g,x,y,w,h,lw=0.6){ g.appendChild(el('rect',{x,y,width:w,height:h,class:'rb','stroke-width':lw})); }
+
+const OVL = {
+ frame(){ const g=G(); BOX(g,10,10,530,730,1.2);
+   ARR(g,0,120,10,120,0.8); TB(g,40,113,'1 см',15,'middle');
+   ARR(g,540,120,550,120,0.8); TB(g,510,113,'1 см',15,'middle');
+   ARR(g,275,0,275,10,0.8); TB(g,275,36,'1 см',15);
+   ARR(g,275,740,275,750,0.8); TB(g,275,724,'1 см',15);
+   TB(g,275,380,'рамка 53 × 73 см',24); return g; },
+ blocks(){ const g=G(); const B=[[18,14,514,46,'ЗАГОЛОВОК'],[18,64,514,262,'ПЕРСПЕКТИВА 51,4 × 26,2'],[18,350,258,162,'ГЕНПЛАН 25,8 × 16,2'],
+   [290,334,242,178,'КОНЦЕПЦИЯ + РОЗА ВЕТРОВ'],[18,522,180,116,'ФАСАД'],[205,522,95,116,'РАЗРЕЗ'],[355,522,177,116,'ПЛАН'],
+   [18,642,215,70,'МАТЕРИАЛЫ'],[225,642,155,98,'УЗЕЛ 1'],[392,642,140,98,'ТАБЛИЦА, ШТАМП']];
+   for(const [x,y,w,h,s] of B){ BOX(g,x,y,w,h,1); TB(g,x+w/2,y+h/2+4,s,Math.min(17,w/s.length*1.55)); }
+   for(const [y,s] of [[64,'6,4'],[350,'35'],[522,'52,2'],[642,'64,2']]){ L(g,0,y,18,y,0.8,'3 2'); TB(g,9,y-3,s,10); }
+   return g; },
+ title(){ const g=G(); L(g,10,40,330,40,0.5,'3 2'); TB(g,345,46,'низ букв: 4 см сверху',10,'start');
+   ARR(g,10,22,18,22,0.6); TB(g,14,16,'1,8',6); ARR(g,12,23,12,40,0.6); TB(g,200,20,'высота букв 1,7 см',10,'start');
+   L(g,18,57,532,57,0.8); TB(g,420,68,'линия: 5,7 см сверху',10); return g; },
+ persp(){ const g=G(); BOX(g,18,64,514,262,1.5); TB(g,275,200,'ВКЛЕИТЬ распечатку 51,4 × 26,2 см',14);
+   ARR(g,0,80,18,80,1); TB(g,9,74,'1,8',8); ARR(g,40,0,40,64,1); TB(g,52,40,'6,4',8); return g; },
+ genplan(){ const g=G(); BOX(g,18,350,258,162,0.5);
+   ARR(g,4,425,4,462,0.6); TB(g,4,446,'3,7',5); L(g,0,425,128,425,0.4,'2 1.5'); TB(g,60,430,'42,5 см сверху',4.5);
+   L(g,225.5,350,225.5,512,0.4,'2 1.5'); L(g,260.5,350,260.5,512,0.4,'2 1.5'); TB(g,243,470,'22,6 – 26,1',4.5);
+   BOX(g,128,412.4,30,10.7,0.8); TB(g,143,404,'павильон 3 × 1,1 см',5); L(g,128,350,128,412,0.4,'2 1.5'); TB(g,128,356,'12,8 см',4.5);
+   TB(g,147,343,'1 метр = 0,5 см',6); return g; },
+ rose(){ const g=G(); const cx=492, cy=398; L(g,cx-36,cy,cx+36,cy,0.3,'1.5 1'); L(g,cx,cy-36,cx,cy+36,0.3,'1.5 1');
+   DOT(g,cx,cy,0.9); TB(g,cx-24,cy+44,'центр: 51,2 / 39,8 см',3.8); ARR(g,cx,cy,cx+30*Math.cos(-0.5),cy+30*Math.sin(-0.5),0.4); TB(g,cx+21,cy-17,'R = 3 см',3.6);
+   const r=[2.1,2.85,1.8,1.2,1.05,1.65,1.95,2.4]; r.forEach((v,i)=>{ const a=i*Math.PI/4; const x=cx+Math.sin(a)*v*10, y=cy-Math.cos(a)*v*10; DOT(g,x,y,0.7); });
+   return g; },
+ concept(){ const g=G(); ARR(g,276,336,290,336,0.6); TB(g,283,331,'29 см',4); BOX(g,290,442,150,70,0.8); TB(g,365,480,'вклеить фото 15 × 7',6); return g; },
+ facade(){ const g=G(); const ox=58, oy=618; L(g,10,oy,200,oy,0.4,'2 1.5'); TB(g,28,oy+10,'земля: 61,8 см',4.2);
+   ARR(g,18,600,ox,600,0.4); TB(g,38,596,'5,8 см',3.6);
+   [0.3,1.65,3.0,4.35,5.7].forEach((x,i)=>{ L(g,ox+x*20,oy+4,ox+x*20,oy+12,0.35); });
+   TB(g,ox+43,oy+28,'шаг рёбер 2,7 см',4);
+   const h=[6.4,6.3,6.1,5.9,5.8,5.9,6.2,6.5,6.6]; h.forEach((v,i)=>{ const x=ox+i*15, y=oy-v*10; L(g,x,oy,x,y,0.2,'1 1'); DOT(g,x,y,0.75); TB(g,x,y-4,String(v).replace('.',','),2.9); });
+   return g; },
+ razrez(){ const g=G(); const ox=240, oy=618; L(g,205,oy,300,oy,0.3,'2 1.5'); L(g,ox,530,ox,640,0.3,'2 1.5'); TB(g,ox,532,'24 см',3.6);
+   L(g,274,560,274,640,0.3,'2 1.5'); TB(g,274,642,'27,4 см',3.6); ARR(g,242,636,274,636,0.35); TB(g,258,633,'3,2',3.2);
+   TB(g,218,610,'земля 61,8',3.4); return g; },
+ plan(){ const g=G(); L(g,345,590,540,590,0.35,'2 1.5'); TB(g,370,598,'59 см сверху',3.8);
+   L(g,392,525,392,645,0.35,'2 1.5'); TB(g,392,527,'39,2 см',3.8); ARR(g,392,548,512,548,0.35); TB(g,452,545,'12 см',3.8);
+   ARR(g,520,551.6,520,594.4,0.35); TB(g,530,575,'4,3',3.6); return g; },
+ mat(){ const g=G(); ARR(g,10,664,18,664,0.4); TB(g,14,660,'1,8',3.4); L(g,18,650,240,650,0.3,'2 1.5'); TB(g,120,646,'65 см сверху',4); return g; },
+ uzel(){ const g=G(); L(g,282,660,282,745,0.3,'2 1.5'); TB(g,282,664,'ось: 28,2 см',3.8); L(g,225,712,380,712,0.3,'2 1.5'); TB(g,240,708,'71,2 см',3.4);
+   TB(g,282,742,'фундамент 5 см',3.6); return g; },
+ tep(){ const g=G(); L(g,395,642,395,740,0.3,'2 1.5'); TB(g,395,645,'39,5 см',3.8); BOX(g,410,726,122,14,0.8); TB(g,471,722,'штамп 12,2 × 1,4',4); return g; },
+};
+
+// ---------- шаги
+const S = [
+ {d:7,  f:[0,0,550,750], t:'Как начертить планшет 55 × 75 см', n:'Подготовка', L:[
+   'Понадобится: карандаш, ластик, линейка 50–60 см, угольник, циркуль',
+   'Линеры (тонкие ручки) <b>0,1 · 0,3 · 0,5 мм</b>',
+   'Все размеры — <b>в сантиметрах</b> на листе',
+   'Отмеряй всегда от <b>левого</b> и <b>верхнего</b> края листа',
+   'Сначала всё тонко карандашом, обводим в конце']},
+ {d:9,  f:[0,0,550,750], sec:['frame'], ov:'frame', t:'Рамка', L:[
+   'Отступи по <b>1 см</b> от каждого края листа',
+   'Начерти рамку тонким карандашом',
+   'Размер рамки: <b>53 × 73 см</b>']},
+ {d:15, f:[0,0,550,750], ov:'blocks', t:'Разметка: где что будет', L:[
+   'Тонко размечаем места всех частей:',
+   'Перспектива: <b>1,8 см</b> слева, <b>6,4 см</b> сверху, размер <b>51,4 × 26,2</b>',
+   'Генплан: <b>1,8 см</b> слева, <b>35 см</b> сверху, размер <b>25,8 × 16,2</b>',
+   'Фасад, разрез, план: полоса от <b>52 до 65 см</b> сверху',
+   'Материалы, узел, таблица: от <b>64 см</b> до низа']},
+ {d:9,  f:[8,6,540,66], sec:['title'], ov:'title', t:'Заголовок', L:[
+   '«ОСТАНОВКА»: от <b>1,8 см</b> слева, низ букв на <b>4 см</b> сверху',
+   'Высота букв <b>1,7 см</b>',
+   'Под ним подпись курсивом и длинная линия на <b>5,7 см</b> сверху',
+   'Справа цифры: 6,00 м · 2,14 м · 3,25 м · 12,8 м² · 6 мест']},
+ {d:8,  f:[8,52,540,284], sec:['persp'], ov:'persp', img:true, t:'Перспектива', L:[
+   'Перспективу <b>не рисуем</b> — печатаем и вклеиваем',
+   'Файл: <b>perspektiva_51x26.pdf</b>',
+   'Рамка: <b>51,4 × 26,2 см</b>']},
+ {d:22, f:[8,330,282,190], sec:['genplan'], ov:'genplan', t:'Генеральный план · М 1:200', L:[
+   '<div class=h>1 метр = 0,5 см</div>',
+   'Рамка <b>25,8 × 16,2 см</b>',
+   'Дорога: от <b>42,5</b> до <b>46,2 см</b> сверху (ширина 3,7 см)',
+   'Поперечная улица: от <b>22,6</b> до <b>26,1 см</b> слева',
+   'Павильон: прямоугольник <b>3 × 1,1 см</b>, левый край <b>12,8 см</b>',
+   'Деревья — кружки циркулем, диаметр <b>1,6–2,3 см</b>',
+   'Дорожки сквера — плавные линии от руки']},
+ {d:17, f:[440,352,104,136], sec:['rose'], ov:'rose', t:'Роза ветров и солнце', L:[
+   'Центр: <b>51,2 см</b> слева, <b>39,8 см</b> сверху',
+   'Круг циркулем радиусом <b>3 см</b> (внутри пунктир 1 и 2 см)',
+   '8 лучей через 45°: С, СВ, В, ЮВ, Ю, ЮЗ, З, СЗ',
+   'От центра по лучам: С <b>2,1</b> · СВ <b>2,85</b> · В <b>1,8</b> · ЮВ <b>1,2</b> · Ю <b>1,05</b> · ЮЗ <b>1,65</b> · З <b>1,95</b> · СЗ <b>2,4</b> см — соедини точки',
+   'Дуги солнца: <b>восход справа (восток)</b>, <b>закат слева (запад)</b>']},
+ {d:11, f:[272,326,180,196], sec:['concept','persp2'], ov:'concept', img:true, t:'Концепция «Биоорганика»', L:[
+   'Начинаем на <b>29 см</b> слева, рядом с генпланом',
+   'Заголовок и текст — переписать по образцу',
+   'Значки: лист → рёбра → волна → павильон',
+   'Внизу вклеить маленькое фото <b>15 × 7 см</b>']},
+ {d:30, f:[8,516,200,140], sec:['facade'], ov:'facade', t:'Фасад · М 1:50', L:[
+   '<div class=h>1 метр = 2 см</div>',
+   'Линия земли: <b>61,8 см</b> сверху',
+   'Павильон: от <b>5,8</b> до <b>17,8 см</b> слева (длина 12 см)',
+   'Рёбра через <b>2,7 см</b>, первое в 0,6 см от края, толщина <b>0,4 см</b>',
+   'Кровля: точки каждые 1,5 см на высоте <b>6,4 · 6,3 · 6,1 · 5,9 · 5,8 · 5,9 · 6,2 · 6,5 · 6,6 см</b> — соедини волной',
+   'Скамья на высоте <b>0,94 см</b>, стекло до <b>4,6 см</b>']},
+ {d:22, f:[198,516,112,136], sec:['razrez'], ov:'razrez', t:'Разрез А–А · М 1:50', L:[
+   'Земля та же: <b>61,8 см</b> сверху',
+   'Передний край павильона: <b>24 см</b> слева',
+   'Задняя стойка: <b>27,4 см</b> слева (между ними 3,2 см)',
+   'Высота <b>5,8 см</b>, глубина кровли <b>4,3 см</b>',
+   'Ребро — дуга: внизу толщина 0,5 см, у козырька 0,25 см',
+   'Фундамент под стойкой <b>1 × 1,3 см</b> вниз']},
+ {d:17, f:[340,516,202,140], sec:['plan'], ov:'plan', t:'План · М 1:50', L:[
+   'Передний край: <b>59 см</b> сверху',
+   'Левый край: <b>39,2 см</b> слева, длина <b>12 см</b>',
+   'Глубина <b>4,3 см</b> (пунктир — кровля сверху)',
+   'Оси 1–5 через <b>2,7 см</b>',
+   'Скамья <b>7,4 × 1 см</b>, кашпо <b>2,3 × 1 см</b> у задней стены',
+   'Жёлтая полоса у дороги шириной <b>1 см</b>']},
+ {d:10, f:[6,636,240,92], sec:['mat'], ov:'mat', t:'Материалы', L:[
+   'Начало: <b>1,8 см</b> слева, <b>65 см</b> сверху',
+   '8 кружков диаметром <b>1 см</b>, рядом подписи',
+   'Кружки раскрасить как материал: дерево, металл, стекло…']},
+ {d:18, f:[218,636,172,112], sec:['uzel'], ov:'uzel', t:'Узел 1 · М 1:10', L:[
+   '<div class=h>10 см настоящих = 1 см на листе</div>',
+   'Ось ребра: <b>28,2 см</b> слева, верх фундамента <b>71,2 см</b> сверху',
+   'Фундамент шириной <b>5 см</b>, плитка по бокам <b>0,6 см</b>',
+   'Пластина <b>3 × 0,2 см</b>, ребро шириной <b>1,8 см</b>',
+   'Щёки по бокам ребра <b>0,1 см</b>, болты и анкеры — по образцу']},
+ {d:10, f:[380,636,164,110], sec:['tep'], ov:'tep', t:'Линейки, таблица, штамп', L:[
+   'Линейки масштабов: от <b>39,5 см</b> слева',
+   'Таблица показателей — под ними',
+   'Штамп <b>12,2 × 1,4 см</b> в правом нижнем углу — впиши фамилию']},
+ {d:12, f:[0,0,550,750], t:'Обводка', L:[
+   '<b>0,5 мм</b> — то, что разрезано (рёбра в разрезе, фундамент)',
+   '<b>0,3 мм</b> — все контуры',
+   '<b>0,1 мм</b> — размеры, выноски, штриховка',
+   'Аккуратно сотри лишний карандаш']},
+ {d:11, f:[0,0,550,750], color:true, t:'Покраска — и готово!', L:[
+   'Дерево — охра, кровля — серый, стекло — голубой',
+   'Зелень — светло-зелёный, дорога — серый',
+   'Сверяйся с цветным образцом <b>planshet_cvetnoy_55x75.pdf</b>',
+   'Готово! Удачи на контрольной']},
+];
+let acc=0; for(const s of S){ s.t0=acc; acc+=s.d; } const TOTAL=acc; window.TOTAL=TOTAL;
+
+// ---------- элементы чертежа по разделам
+const SEC = {};
+for (const g of SH.querySelectorAll('g[data-sec]')) {
+  const els=[...g.querySelectorAll('path,rect,circle,line,polygon,polyline,ellipse,text,image')].filter(e=>!e.closest('clipPath')&&!e.closest('pattern'));
+  SEC[g.dataset.sec]=els.map(e=>{ let len=0; const isT=e.tagName==='text'||e.tagName==='image';
+     if(!isT){ try{ len=e.getTotalLength(); }catch(_){ len=0; } }
+     return {e,len,isT,st:-1}; });
+}
+const secStep = {}; S.forEach((s,i)=>(s.sec||[]).forEach(n=>secStep[n]=i));
+function setEl(o,p){ // p: 0 скрыт, 1 полностью
+  const q=Math.round(p*40)/40; if(q===o.st) return; o.st=q; const e=o.e;
+  if(q<=0){ e.style.setProperty('visibility','hidden','important'); return; }
+  e.style.setProperty('visibility','visible','important');
+  if(o.isT){ e.style.setProperty('opacity',q,'important'); return; }
+  if(q>=1){ e.style.strokeDasharray=''; e.style.strokeDashoffset=''; e.style.removeProperty('fill-opacity'); return; }
+  if(o.len>0){ e.style.strokeDasharray=o.len+' '+o.len; e.style.strokeDashoffset=o.len*(1-q); }
+  e.style.setProperty('fill-opacity',Math.min(1,q*1.5),'important');
+}
+const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x)), ease=x=>x<.5?2*x*x:1-Math.pow(-2*x+2,2)/2;
+// ---------- камера
+let curStep=-1;
+function viewAt(t){
+  let i=S.findIndex(s=>t<s.t0+s.d); if(i<0) i=S.length-1;
+  const s=S[i], prev=S[Math.max(0,i-1)];
+  const u=ease(clamp((t-s.t0)/1.4));
+  const f=s.f.map((v,k)=>prev.f[k]+(v-prev.f[k])*u);
+  // соотношение окна 1180×1010
+  let [x,y,w,h]=f; const ar=1180/1010; if(w/h<ar){ const nw=h*ar; x-=(nw-w)/2; w=nw; } else { const nh=w/ar; y-=(nh-h)/2; h=nh; }
+  const pad=0.04; x-=w*pad; y-=h*pad; w*=1+2*pad; h*=1+2*pad;
+  SH.setAttribute('viewBox',`${x} ${y} ${w} ${h}`);
+  // миникарта
+  const m=document.getElementById('mrect'); const k=150/550;
+  m.style.left=clamp(f[0]*k,0,150)+'px'; m.style.top=clamp(f[1]*k,0,205)+'px'; m.style.width=Math.min(150,f[2]*k)+'px'; m.style.height=Math.min(205,f[3]*k)+'px';
+  return i;
+}
+function panel(i,t){
+  const s=S[i];
+  if(i!==curStep){ curStep=i;
+    document.getElementById('stepn').textContent = i===0?'Видеоурок':`Шаг ${i} из ${S.length-1}`;
+    document.getElementById('ttl').textContent=s.t;
+    document.getElementById('lines').innerHTML=s.L.map(l=>l.startsWith('<div')?l:`<div>${l}</div>`).join('');
+    OV.innerHTML=''; if(s.ov){ OV.appendChild(OVL[s.ov]()); }
+  }
+  const lt=t-s.t0;
+  // появление строк по очереди
+  const ls=[...document.getElementById('lines').children];
+  ls.forEach((d,k)=>{ const a=clamp((lt-0.6-k*Math.min(1.6,(s.d*0.45)/ls.length))/0.5); d.style.opacity=a; d.style.transform=`translateX(${(1-a)*24}px)`; });
+  const head=clamp(lt/0.5); document.getElementById('ttl').style.opacity=head; document.getElementById('stepn').style.opacity=head;
+  // оверлей: проявляется, к концу шага гаснет
+  OV.style.opacity = clamp((lt-0.4)/0.8)*clamp((s.d-lt)/0.8);
+  document.getElementById('progf').style.width=(t/TOTAL*100)+'%';
+}
+window.renderAt = t => {
+  const i=viewAt(t); panel(i,t);
+  for(const [name,arr] of Object.entries(SEC)){
+    const si=secStep[name]; let u;
+    if(si===undefined) u=1; else { const s=S[si]; u=clamp((t-s.t0-1.2)/(s.d*0.72-1.2)); }
+    const n=arr.length, w=Math.min(0.3, Math.max(6/n,0.02));
+    arr.forEach((o,k)=>setEl(o, u>=1?1:clamp((u-(k/n)*(1-w))/w)));
+  }
+  // финал: цвет
+  const last=S[S.length-1]; document.getElementById('color').setAttribute('opacity', clamp((t-last.t0-0.3)/2.2));
+};
+window.READY=true;
+</script></body></html>
