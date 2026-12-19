@@ -40,6 +40,7 @@ def title(x, y, name, scale, w=None):
 L = 18          # левое поле содержимого
 R = W - 18      # правое
 
+add('<!--SEC:title-->')
 # ================================================================== ЗАГОЛОВОК
 text(L, 40, "ОСТАНОВКА", size=24, family="DejaVu Serif", letter_spacing="2.5")
 text(L + 1, 52, "остановочный павильон «Волна» · биоорганика в городской среде", size=5.2,
@@ -51,6 +52,7 @@ for i, (a, b) in enumerate([("длина", "6,00 м"), ("глубина", "2,14 
     text(x, 34, b, size=7.0, family="DejaVu Serif")
     text(x, 41, a, size=3.0, fill="#7a6e63")
 
+add('<!--SEC:persp-->')
 # ================================================================== ПЕРСПЕКТИВА
 py0, ph = 64, 262
 add(f'<clipPath id="pclip"><rect x="{L}" y="{py0}" width="{R-L}" height="{ph}"/></clipPath>')
@@ -60,6 +62,7 @@ add(f'<rect x="{L}" y="{py0}" width="{R-L}" height="{ph}" fill="none" stroke="{I
 add(f'<rect x="{L}" y="{py0+ph-13}" width="78" height="13" fill="{PAPER}" opacity="0.92"/>')
 text(L + 4, py0 + ph - 5, "ПЕРСПЕКТИВА", size=5.4, family="DejaVu Serif", letter_spacing="0.25")
 
+add('<!--SEC:genplan-->')
 # ================================================================== ГЕНПЛАН 1:200
 G0 = 340
 title(L, G0, "ГЕНЕРАЛЬНЫЙ ПЛАН", "М 1:200", 95)
@@ -140,6 +143,7 @@ gl(-1.3, 0.9, "знак «А»", anchor="end")
 gl(-9, 2.2, "цветник", anchor="middle")
 gv.text(23.0, 12.0, "ул.", size=2.2, anchor="middle", fill="#5a544e")
 
+add('<!--SEC:rose-->')
 # --- роза ветров + путь солнца (отдельный круг в углу сквера, север вверх)
 RW = 30
 rcx, rcy = R - 40, G0 + 58
@@ -190,6 +194,7 @@ for i, (c_, t_) in enumerate(lg):
     add(f'<line x1="{rcx-26}" y1="{f(yy-1)}" x2="{rcx-20}" y2="{f(yy-1)}" stroke="{c_}" stroke-width="0.9"/>')
     text(rcx - 18, yy, t_, size=2.5, fill="#4a423b")
 
+add('<!--SEC:concept-->')
 # ================================================================== КОНЦЕПЦИЯ «БИООРГАНИКА»
 cx0, cy0 = 290, G0
 title(cx0, cy0, "КОНЦЕПЦИЯ · БИООРГАНИКА", "форма из природы", 120)
@@ -236,6 +241,7 @@ ori = ["Ориентация: павильон открыт на юг, к дор
 for i, l in enumerate(ori):
     text(cx0, py_ + 32 + i * 4.4, l, size=2.8, fill="#4a423b")
 
+add('<!--SEC:persp2-->')
 # вторая перспектива — вид с тротуара
 p2_b64 = base64.b64encode(open(sys.argv[2], "rb").read()).decode() if len(sys.argv) > 2 else None
 if p2_b64:
@@ -248,20 +254,24 @@ if p2_b64:
 # ================================================================== ФАСАД / РАЗРЕЗ А–А / ПЛАН  (1:50)
 k = 20
 R4 = 528            # верх ряда
+add('<!--SEC:facade-->')
 run(section("ФАСАД 1:50"), [
     ("fv = View(192, 92, k)", f"fv = View({L+40}, {R4+90}, k)"),
     ('title(186, 17, "ФАСАД", "М 1:50", 30)', f'title({L}, {R4}, "ФАСАД", "М 1:50", 40)'),
 ])
+add('<!--SEC:razrez-->')
 run(section("РАЗРЕЗ 1-1 1:50"), [
     ("xv = View(305, 196, k)", f"xv = View({L+222}, {R4+90}, k)"),
     ('title(285, 116, "РАЗРЕЗ 1–1", "М 1:50", 46)', f'title({L+190}, {R4}, "РАЗРЕЗ А–А", "М 1:50", 56)'),
 ])
+add('<!--SEC:plan-->')
 run(section("ПЛАН 1:50"), [
     ("pv = FlipView(56, 215, k)", f"pv = FlipView({R-140}, {R4+62}, k)"),
     ('title(26, 166, "ПЛАН", "М 1:50  (на отм. +1.000)", 44)', f'title({R-172}, {R4}, "ПЛАН", "М 1:50  (на отм. +1.000)", 60)'),
     ('"1", size=2.4, anchor="middle", weight=600', '"А", size=2.6, anchor="middle", weight=600'),
 ])
 
+add('<!--SEC:mat-->')
 # ================================================================== МАТЕРИАЛЫ
 R5 = 650
 run(section("МАТЕРИАЛЫ / ЭКСПЛИКАЦИЯ"), [
@@ -271,6 +281,7 @@ run(section("МАТЕРИАЛЫ / ЭКСПЛИКАЦИЯ"), [
     ("x = mx + col*108; y = my + 10 + row*12.2", "x = mx + col*112; y = my + 12 + row*12.6"),
 ])
 
+add('<!--SEC:uzel-->')
 # ================================================================== УЗЕЛ 1 · 1:10
 nk = 100                                  # 1 м = 100 мм на листе
 NX0 = 240
@@ -331,6 +342,7 @@ add(f'<line x1="{f(ax-3.9)}" y1="{f(ay+3.9)}" x2="{f(ax-7)}" y2="{f(ay+10.5)}" s
 add(f'<circle cx="{f(ax-8)}" cy="{f(ay+12.6)}" r="2.3" fill="{PAPER}" stroke="{INK}" stroke-width="0.25"/>')
 text(ax - 8, ay + 13.5, "1", size=2.6, anchor="middle", weight=600)
 
+add('<!--SEC:tep-->')
 # ================================================================== ЛИНЕЙКИ, ТЭП, ШТАМП
 def scalebar(x, y, k_, meters, step, label):
     n = int(round(meters / step))
